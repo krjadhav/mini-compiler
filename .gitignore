@@ -1,0 +1,7 @@
+.local/
+.DS_Store
+*.o
+*.s
+wendc
+tests/*.bin
+examples/*.bin
