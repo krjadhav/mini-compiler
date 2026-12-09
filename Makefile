@@ -10,10 +10,13 @@ runtime.o: runtime.c
 test: wendc runtime.o
 	./tests/run_tests.sh
 
+wasm-test: wendc
+	./tests/run_wasm.sh
+
 bench: wendc runtime.o
 	./bench/run.sh
 
 clean:
 	rm -f wendc runtime.o tests/*.bin tests/*.gen.s examples/*.bin examples/*.gen.s
 
-.PHONY: test bench clean
+.PHONY: test wasm-test bench clean

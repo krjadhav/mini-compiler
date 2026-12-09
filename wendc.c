@@ -2222,6 +2222,512 @@ static void gen_ir_program(Node *prog) {
     emit("\t.zerofill __DATA,__bss,_wend_display,%d,3", MAX_DEPTH * 8);
 }
 
+/* ------------------------------------------------------------------ */
+/* WASM binary backend (--wasm)                                        */
+/*                                                                     */
+/* Emits a .wasm module directly (no WABT needed). Scalars that no     */
+/* nested function captures become wasm locals; arrays and captured    */
+/* vars live in a linear-memory frame addressed through the same       */
+/* display scheme as the native backend (display at mem[0..128),       */
+/* frames grow up from the $sp global). Output goes through the host:  */
+/* println/print import six functions from the "wend" module. Wend     */
+/* ints are i32; division and remainder are guarded because wasm traps */
+/* on x/0 where AArch64 sdiv returns 0.                                */
+/* ------------------------------------------------------------------ */
+
+typedef struct { unsigned char *p; size_t n, cap; } Buf;
+
+static void bput(Buf *b, int byte) {
+    if (b->n == b->cap) {
+        b->cap = b->cap ? b->cap * 2 : 256;
+        b->p = realloc(b->p, b->cap);
+        if (!b->p) { fprintf(stderr, "wendc: out of memory\n"); exit(1); }
+    }
+    b->p[b->n++] = (unsigned char)byte;
+}
+
+static void bbytes(Buf *b, const void *p, size_t n) {
+    for (size_t i = 0; i < n; i++) bput(b, ((const unsigned char *)p)[i]);
+}
+
+static void buleb(Buf *b, unsigned long v) {
+    do {
+        int byte = v & 0x7F;
+        v >>= 7;
+        if (v) byte |= 0x80;
+        bput(b, byte);
+    } while (v);
+}
+
+static void bsleb(Buf *b, long v) {
+    int more = 1;
+    while (more) {
+        int byte = v & 0x7F;
+        v >>= 7;
+        if ((v == 0 && !(byte & 0x40)) || (v == -1 && (byte & 0x40))) more = 0;
+        else byte |= 0x80;
+        bput(b, byte);
+    }
+}
+
+static void bname(Buf *b, const char *s) {
+    buleb(b, strlen(s));
+    bbytes(b, s, strlen(s));
+}
+
+enum {
+    W_UNREACHABLE = 0x00, W_BLOCK = 0x02, W_LOOP = 0x03, W_IF = 0x04,
+    W_ELSE = 0x05, W_END = 0x0B, W_BR = 0x0C, W_BR_IF = 0x0D,
+    W_RETURN = 0x0F, W_CALL = 0x10, W_DROP = 0x1A,
+    W_LGET = 0x20, W_LSET = 0x21, W_GGET = 0x23, W_GSET = 0x24,
+    W_LOAD = 0x28, W_STORE = 0x36,
+    W_EQZ = 0x45, W_EQ = 0x46, W_NE = 0x47, W_LT = 0x48, W_GT = 0x4A,
+    W_LE = 0x4C, W_GE = 0x4E,
+    W_ADD = 0x6A, W_SUB = 0x6B, W_MUL = 0x6C, W_DIV = 0x6D, W_REM = 0x6F,
+    W_I32 = 0x7F, W_VOID = 0x40
+};
+
+#define W_NIMPORT 6
+static const struct { const char *name; int nparams; } wimports[W_NIMPORT] = {
+    { "println_int", 1 }, { "print_int", 1 },
+    { "println_bool", 1 }, { "print_bool", 1 },
+    { "println_str", 2 }, { "print_str", 2 },
+};
+
+/* type table: (nparams, has_result) pairs */
+static int wtypes[32][2];
+static int nwtypes;
+
+static int wtype_find(int nparams, int result, const Node *params) {
+    for (int t = 0; t < nwtypes; t++) {
+        if (wtypes[t][0] != nparams || wtypes[t][1] != result) continue;
+        (void)params;
+        return t;
+    }
+    int t = nwtypes++;
+    wtypes[t][0] = nparams;
+    wtypes[t][1] = result;
+    return t;
+}
+
+static Buf wcode;               /* body of the function being emitted */
+static int w_fp, w_saved, w_scr; /* local indices */
+static int w_nlocal;            /* next free local index */
+static int w_sdepth;            /* scratch pair depth for div/mod/index */
+static int w_cur_depth;         /* static depth of current function */
+
+typedef struct WStr {
+    int addr;
+    const char *text;
+    struct WStr *next;
+} WStr;
+static WStr *wstrs, **wstrs_tail = &wstrs;
+static int w_next_addr = 1024;  /* strings live above the display area */
+
+static Node *wfuncs[256];
+static int nwfuncs;
+
+static void wcollect(Node *n) {
+    for (; n; n = n->next) {
+        if (n->kind == N_FUNC) {
+            if (nwfuncs == 256) error(n->line, "too many functions for wasm backend");
+            n->sym->vreg = nwfuncs + 1;     /* position in wfuncs + 1 */
+            wfuncs[nwfuncs++] = n;
+            wcollect(n->b);
+        } else {
+            wcollect(n->a);
+            wcollect(n->b);
+            wcollect(n->c);
+        }
+    }
+}
+
+static void wlget(int i) { bput(&wcode, W_LGET); buleb(&wcode, i); }
+static void wlset(int i) { bput(&wcode, W_LSET); buleb(&wcode, i); }
+static void wconst(long v) { bput(&wcode, 0x41); bsleb(&wcode, (int32_t)v); }
+static void wload(void) { bput(&wcode, W_LOAD); buleb(&wcode, 2); buleb(&wcode, 0); }
+static void wstore(void) { bput(&wcode, W_STORE); buleb(&wcode, 2); buleb(&wcode, 0); }
+
+/* local slot for a scalar var, assigned lazily; vreg = index + 1 */
+static int wvar_local(Symbol *s) {
+    if (!s->vreg) s->vreg = w_nlocal++ + 1;
+    return s->vreg - 1;
+}
+
+static int wmem_var(Symbol *s) {
+    return s->type.kind == TY_ARRAY || s->captured;
+}
+
+/* push the linear-memory address of a non-local (frame) variable */
+static void waddr(Symbol *s) {
+    if (s->depth == w_cur_depth) {
+        wlget(w_fp);
+    } else {
+        wconst(s->depth * 4);
+        wload();                /* display[depth] */
+    }
+    wconst(-s->offset);
+    bput(&wcode, W_ADD);
+}
+
+static void wgen_expr(Node *e);
+static void wgen_epilogue(void);
+
+static void wgen_value_store(Symbol *s, Node *rhs) {
+    if (!wmem_var(s)) {
+        wgen_expr(rhs);
+        wlset(wvar_local(s));
+    } else {
+        waddr(s);
+        wgen_expr(rhs);
+        wstore();
+    }
+}
+
+static void wgen_expr(Node *e) {
+    switch (e->kind) {
+    case N_INTLIT: case N_BOOLLIT:
+        wconst(e->ival);
+        break;
+    case N_VAR:
+        if (!wmem_var(e->sym)) wlget(wvar_local(e->sym));
+        else { waddr(e->sym); wload(); }
+        break;
+    case N_INDEX:
+        waddr(e->a->sym);
+        wgen_expr(e->b);
+        wconst(4);
+        bput(&wcode, W_MUL);
+        bput(&wcode, W_ADD);
+        wload();
+        break;
+    case N_CALL: {
+        for (Node *a = e->a; a; a = a->next) wgen_expr(a);
+        bput(&wcode, W_CALL);
+        buleb(&wcode, W_NIMPORT + e->sym->vreg - 1);
+        break;
+    }
+    case N_BINOP:
+        if (e->op == T_AND) {
+            wgen_expr(e->a);
+            bput(&wcode, W_IF); bput(&wcode, W_I32);
+            wgen_expr(e->b);
+            bput(&wcode, W_ELSE);
+            wconst(0);
+            bput(&wcode, W_END);
+        } else if (e->op == T_OR) {
+            wgen_expr(e->a);
+            bput(&wcode, W_IF); bput(&wcode, W_I32);
+            wconst(1);
+            bput(&wcode, W_ELSE);
+            wgen_expr(e->b);
+            bput(&wcode, W_END);
+        } else if (e->op == T_SLASH || e->op == T_PERCENT) {
+            /* wasm traps on x/0; Wend (like AArch64) yields 0 and a */
+            int d = w_sdepth++;
+            if (d >= 8) error(e->line, "division nesting too deep for wasm backend");
+            wgen_expr(e->a);
+            wlset(w_scr + 2 * d);
+            wgen_expr(e->b);
+            wlset(w_scr + 2 * d + 1);
+            wlget(w_scr + 2 * d + 1);
+            bput(&wcode, W_EQZ);
+            bput(&wcode, W_IF); bput(&wcode, W_I32);
+            if (e->op == T_SLASH) wconst(0);
+            else wlget(w_scr + 2 * d);
+            bput(&wcode, W_ELSE);
+            wlget(w_scr + 2 * d);
+            wlget(w_scr + 2 * d + 1);
+            bput(&wcode, e->op == T_SLASH ? W_DIV : W_REM);
+            bput(&wcode, W_END);
+            w_sdepth--;
+        } else {
+            wgen_expr(e->a);
+            wgen_expr(e->b);
+            int op;
+            switch (e->op) {
+            case T_PLUS: op = W_ADD; break;
+            case T_MINUS: op = W_SUB; break;
+            case T_STAR: op = W_MUL; break;
+            case T_EQ: op = W_EQ; break;
+            case T_NE: op = W_NE; break;
+            case T_LT: op = W_LT; break;
+            case T_GT: op = W_GT; break;
+            case T_LE: op = W_LE; break;
+            default: op = W_GE; break;
+            }
+            bput(&wcode, op);
+        }
+        break;
+    case N_UNOP:
+        if (e->op == T_NOT) {
+            wgen_expr(e->a);
+            bput(&wcode, W_EQZ);
+        } else {
+            wconst(0);
+            wgen_expr(e->a);
+            bput(&wcode, W_SUB);
+        }
+        break;
+    default:
+        error(e->line, "internal error: bad expression kind in wasm backend");
+    }
+}
+
+static void wgen_stmt(Node *s, int ret_i32) {
+    switch (s->kind) {
+    case N_FUNC:
+        break;                          /* collected and emitted separately */
+    case N_VARDECL:
+        if (s->a) wgen_value_store(s->sym, s->a);
+        break;
+    case N_ASSIGN:
+        if (s->a->kind == N_VAR) {
+            wgen_value_store(s->a->sym, s->b);
+        } else {
+            int d = w_sdepth++;
+            if (d >= 8) error(s->line, "expression nesting too deep for wasm backend");
+            wgen_expr(s->b);
+            wlset(w_scr + 2 * d);
+            waddr(s->a->a->sym);
+            wgen_expr(s->a->b);
+            wconst(4);
+            bput(&wcode, W_MUL);
+            bput(&wcode, W_ADD);
+            wlget(w_scr + 2 * d);
+            wstore();
+            w_sdepth--;
+        }
+        break;
+    case N_IF:
+        wgen_expr(s->a);
+        bput(&wcode, W_IF); bput(&wcode, W_VOID);
+        wgen_stmt(s->b, ret_i32);
+        if (s->c) {
+            bput(&wcode, W_ELSE);
+            wgen_stmt(s->c, ret_i32);
+        }
+        bput(&wcode, W_END);
+        break;
+    case N_WHILE:
+        bput(&wcode, W_BLOCK); bput(&wcode, W_VOID);
+        bput(&wcode, W_LOOP); bput(&wcode, W_VOID);
+        wgen_expr(s->a);
+        bput(&wcode, W_EQZ);
+        bput(&wcode, W_BR_IF); buleb(&wcode, 1);
+        wgen_stmt(s->b, ret_i32);
+        bput(&wcode, W_BR); buleb(&wcode, 0);
+        bput(&wcode, W_END);
+        bput(&wcode, W_END);
+        break;
+    case N_RETURN:
+        if (s->a) wgen_expr(s->a);
+        else if (ret_i32) wconst(0);
+        wgen_epilogue();
+        bput(&wcode, W_RETURN);
+        break;
+    case N_PRINT:
+        if (s->a->kind == N_STRLIT) {
+            WStr *lit = xalloc(sizeof *lit);
+            lit->addr = w_next_addr;
+            lit->text = s->a->sval;
+            w_next_addr += (int)strlen(s->a->sval) + 1;
+            *wstrs_tail = lit;
+            wstrs_tail = &lit->next;
+            wconst(lit->addr);
+            wconst((long)strlen(s->a->sval));
+            bput(&wcode, W_CALL);
+            buleb(&wcode, s->op ? 5 : 4);
+        } else {
+            wgen_expr(s->a);
+            bput(&wcode, W_CALL);
+            int imp = s->a->type.kind == TY_BOOL ? 2 : 0;
+            buleb(&wcode, imp + (s->op ? 1 : 0));
+        }
+        break;
+    case N_CALL:
+        wgen_expr(s);
+        if (s->type.kind != TY_VOID) bput(&wcode, W_DROP);
+        break;
+    case N_BLOCK:
+        for (Node *child = s->a; child; child = child->next)
+            wgen_stmt(child, ret_i32);
+        break;
+    default: error(s->line, "internal error: bad statement in wasm backend");
+    }
+}
+
+static int w_frame_size;        /* current function's frame bytes */
+
+static void wgen_epilogue(void) {
+    wconst(w_cur_depth * 4);
+    wlget(w_saved);
+    wstore();                   /* display[depth] = saved */
+    wlget(w_fp);
+    bput(&wcode, W_GSET); buleb(&wcode, 0);     /* sp = fp */
+}
+
+static void wgen_func_body(Node *f, Buf *outbuf) {
+    wcode.n = 0;
+    w_cur_depth = f->sym->depth;
+    w_frame_size = f->sym->frame_size;
+    int nparams = 0;
+    for (Node *p = f->a; p; p = p->next) {
+        p->sym->vreg = nparams + 1;     /* param i lives in local i */
+        nparams++;
+    }
+    w_fp = nparams;
+    w_saved = nparams + 1;
+    w_scr = nparams + 2;
+    w_nlocal = nparams + 18;    /* fp, saved, 8 scratch pairs */
+    w_sdepth = 0;
+    int ret_i32 = f->sym->type.kind != TY_VOID;
+    /* prologue: claim frame, link display */
+    bput(&wcode, W_GGET); buleb(&wcode, 0);
+    wlset(w_fp);
+    bput(&wcode, W_GGET); buleb(&wcode, 0);
+    wconst(w_frame_size);
+    bput(&wcode, W_ADD);
+    bput(&wcode, W_GSET); buleb(&wcode, 0);
+    wconst(w_cur_depth * 4);
+    wload();
+    wlset(w_saved);
+    wconst(w_cur_depth * 4);
+    wlget(w_fp);
+    wstore();
+    /* land captured params in the frame */
+    int pi = 0;
+    for (Node *p = f->a; p; p = p->next, pi++) {
+        if (p->sym->captured) {
+            waddr(p->sym);
+            wlget(pi);
+            wstore();
+        }
+    }
+    wgen_stmt(f->b, ret_i32);
+    wgen_epilogue();
+    if (ret_i32) wconst(0);
+    bput(&wcode, W_END);
+    /* locals decl: one group of i32 covering everything past the params */
+    if (w_nlocal > nparams) {
+        buleb(outbuf, 1);
+        buleb(outbuf, w_nlocal - nparams);
+        bput(outbuf, W_I32);
+    } else {
+        buleb(outbuf, 0);
+    }
+    bbytes(outbuf, wcode.p, wcode.n);
+}
+
+static void wsection(Buf *mod, int id, Buf *payload) {
+    bput(mod, id);
+    buleb(mod, payload->n);
+    bbytes(mod, payload->p, payload->n);
+}
+
+static void gen_wasm_program(Node *prog) {
+    nwfuncs = 0;
+    wcollect(prog->a);
+    /* type table: imports first, then one entry per user function */
+    nwtypes = 0;
+    int imp_type[W_NIMPORT];
+    for (int i = 0; i < W_NIMPORT; i++)
+        imp_type[i] = wtype_find(wimports[i].nparams, 0, NULL);
+    int *func_type = xalloc((size_t)(nwfuncs ? nwfuncs : 1) * sizeof *func_type);
+    for (int i = 0; i < nwfuncs; i++) {
+        Node *f = wfuncs[i];
+        int nparams = 0;
+        for (Node *p = f->a; p; p = p->next) nparams++;
+        func_type[i] = wtype_find(nparams, f->sym->type.kind != TY_VOID, NULL);
+    }
+    Buf mod = {0}, sec = {0};
+    bbytes(&mod, "\0asm", 4);
+    bput(&mod, 1); bput(&mod, 0); bput(&mod, 0); bput(&mod, 0);
+    /* type */
+    sec.n = 0;
+    buleb(&sec, nwtypes);
+    for (int t = 0; t < nwtypes; t++) {
+        bput(&sec, 0x60);
+        buleb(&sec, wtypes[t][0]);
+        for (int k = 0; k < wtypes[t][0]; k++) bput(&sec, W_I32);
+        buleb(&sec, wtypes[t][1]);
+        if (wtypes[t][1]) bput(&sec, W_I32);
+    }
+    wsection(&mod, 1, &sec);
+    /* import */
+    sec.n = 0;
+    buleb(&sec, W_NIMPORT);
+    for (int i = 0; i < W_NIMPORT; i++) {
+        bname(&sec, "wend");
+        bname(&sec, wimports[i].name);
+        bput(&sec, 0x00);
+        buleb(&sec, imp_type[i]);
+    }
+    wsection(&mod, 2, &sec);
+    /* function */
+    sec.n = 0;
+    buleb(&sec, nwfuncs);
+    for (int i = 0; i < nwfuncs; i++) buleb(&sec, func_type[i]);
+    wsection(&mod, 3, &sec);
+    /* memory: 16 pages */
+    sec.n = 0;
+    buleb(&sec, 1);
+    bput(&sec, 0x00);
+    buleb(&sec, 16);
+    wsection(&mod, 5, &sec);
+    /* global: $sp = 4096 */
+    sec.n = 0;
+    buleb(&sec, 1);
+    bput(&sec, W_I32);
+    bput(&sec, 0x01);
+    bput(&sec, 0x41); bsleb(&sec, 4096);
+    bput(&sec, W_END);
+    wsection(&mod, 6, &sec);
+    /* export: main + memory */
+    sec.n = 0;
+    buleb(&sec, 2);
+    int main_idx = -1;
+    for (int i = 0; i < nwfuncs; i++)
+        if (!strcmp(wfuncs[i]->sval, "main")) main_idx = i;
+    if (main_idx < 0) error(0, "no main function for wasm export");
+    bname(&sec, "main");
+    bput(&sec, 0x00);
+    buleb(&sec, W_NIMPORT + main_idx);
+    bname(&sec, "memory");
+    bput(&sec, 0x02);
+    buleb(&sec, 0);
+    wsection(&mod, 7, &sec);
+    /* code */
+    sec.n = 0;
+    buleb(&sec, nwfuncs);
+    for (int i = 0; i < nwfuncs; i++) {
+        Buf body = {0};
+        wgen_func_body(wfuncs[i], &body);
+        buleb(&sec, body.n);
+        bbytes(&sec, body.p, body.n);
+        free(body.p);
+    }
+    wsection(&mod, 10, &sec);
+    /* data: string literals */
+    if (wstrs) {
+        int n = 0;
+        for (WStr *s = wstrs; s; s = s->next) n++;
+        sec.n = 0;
+        buleb(&sec, n);
+        for (WStr *s = wstrs; s; s = s->next) {
+            bput(&sec, 0x00);
+            bput(&sec, 0x41); bsleb(&sec, s->addr);
+            bput(&sec, W_END);
+            buleb(&sec, strlen(s->text) + 1);
+            bbytes(&sec, s->text, strlen(s->text) + 1);
+        }
+        wsection(&mod, 11, &sec);
+    }
+    fwrite(mod.p, 1, mod.n, out);
+    free(mod.p);
+    free(sec.p);
+}
+
 static void dump_ast(Node *n, int depth) {
     static const char *names[] = {
         "function", "parameter", "block", "var", "assign", "if", "while",
@@ -2251,9 +2757,10 @@ static void dump_ast(Node *n, int depth) {
 
 int main(int argc, char **argv) {
     const char *input = NULL, *output = NULL;
-    int dump = 0;
+    int dump = 0, wasm = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--dump-ast")) dump = 1;
+        else if (!strcmp(argv[i], "--wasm")) wasm = 1;
         else if (!strcmp(argv[i], "-O0")) opt_level = 0;
         else if (!strcmp(argv[i], "-o") && i+1 < argc) output = argv[++i];
         else if (!input && argv[i][0] != '-') input = argv[i];
@@ -2275,7 +2782,11 @@ int main(int argc, char **argv) {
     out = output ? fopen(output, "w") : stdout;
     if (!out) { perror(output); return 1; }
     if (dump) dump_ast(prog, 0);
-    else {
+    else if (wasm) {
+        if (opt_level >= 3) fold_constants(prog);
+        if (opt_level >= 5) dse_program(prog);
+        gen_wasm_program(prog);
+    } else {
         if (opt_level >= 3) fold_constants(prog);
         if (opt_level >= 5) dse_program(prog);
         if (opt_level >= 6) {
@@ -2288,6 +2799,6 @@ int main(int argc, char **argv) {
     if (ferror(out) || fclose(out)) { perror("wendc output"); return 1; }
     return 0;
 usage:
-    fprintf(stderr, "usage: wendc [--dump-ast] [-o path] source.wend\n");
+    fprintf(stderr, "usage: wendc [--dump-ast] [--wasm] [-O0] [-o path] source.wend\n");
     return 1;
 }
