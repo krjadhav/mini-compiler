@@ -1,0 +1,34 @@
+fun l0(n:int):int {
+    var a0:int = 1;
+    fun l1(n:int):int {
+        var a1:int = 2;
+        fun l2(n:int):int {
+            var a2:int = 3;
+            fun l3(n:int):int {
+                var a3:int = 4;
+                fun l4(n:int):int {
+                    var a4:int = 5;
+                    if n <= 0 { return a0 + a1 + a2 + a3 + a4; }
+                    if n % 2 == 0 { return l3(n-1) + a4; }
+                    return l4(n-1) + a3;
+                }
+                if n <= 0 { return a3; }
+                return l4(n-1) + a2;
+            }
+            if n <= 0 { return a2; }
+            return l3(n-1) + a1;
+        }
+        if n <= 0 { return a1; }
+        return l2(n-1) + a0;
+    }
+    return l1(n);
+}
+fun main() {
+    var i:int = 0;
+    var acc:int = 0;
+    while i < 50 {
+        acc = acc + l0(30000);
+        i = i + 1;
+    }
+    println acc;
+}

@@ -949,6 +949,7 @@ static int cur_depth;
 static int temp_count;
 static int opt_level = 6;
 static int instrument_print;
+static int static_link_reg;
 
 static const char *print_suffix(Type type) {
     return instrument_print && type.kind == TY_INT ? "int_profiled" : type_name(type);
@@ -1062,10 +1063,34 @@ static void gen_display_addr(void) {
 static void gen_frame_base(Symbol *s) {
     if (s->depth == cur_depth) {
         emit("\tmov x9, x29");
+    } else if (static_link_reg) {
+        /* walk the static chain: x19 holds our own frame, and every
+         * frame saves its encloser's fp at [fp-8] */
+        emit("\tmov x9, x19");
+        for (int d = cur_depth - s->depth; d > 0; d--)
+            emit("\tldr x9, [x9, #-8]");
     } else {
         gen_display_addr();
         emit("\tldr x9, [x9, #%d]", s->depth * 8);
     }
+}
+
+/* -fstatic-link-reg: a nested callee expects x19 to name its enclosing
+ * frame on entry. x19 only ever holds our own frame, so rebuild the link
+ * at every call site; ours is restored from x29 once the call returns.
+ * Walking our own chain is sufficient because the callee's parent is
+ * always a lexical ancestor of ours (Wend has no sibling calls). */
+static void gen_static_link_arg(int callee_depth) {
+    if (!static_link_reg || callee_depth == 0) return;
+    emit("\tmov x9, x19");
+    for (int d = cur_depth - (callee_depth - 1); d > 0; d--)
+        emit("\tldr x9, [x9, #-8]");
+    emit("\tmov x19, x9");
+}
+
+static void gen_static_link_back(int callee_depth) {
+    if (!static_link_reg || callee_depth == 0) return;
+    emit("\tmov x19, x29");
 }
 
 static void gen_expr(Node *e);
@@ -1121,7 +1146,9 @@ static void gen_expr(Node *e) {
         }
         for (int i = nargs - 1; i >= 0; i--)
             emit("\tldr w%d, [sp], #16", i);
+        gen_static_link_arg(e->sym->depth);
         emit("\tbl _%s", e->mangled);
+        gen_static_link_back(e->sym->depth);
         break;
     }
     case N_BINOP:
@@ -1286,19 +1313,27 @@ static void gen_func(Node *f) {
         emit_imm("x10", size);
         emit("\tsub sp, sp, x10");
     }
-    gen_display_addr();
-    emit("\tldr x11, [x9, #%d]", cur_depth * 8);
-    emit("\tstr x11, [x29, #-8]");
-    emit("\tstr x29, [x9, #%d]", cur_depth * 8);
+    if (static_link_reg) {
+        emit("\tstr x19, [x29, #-8]");
+        emit("\tmov x19, x29");
+    } else {
+        gen_display_addr();
+        emit("\tldr x11, [x9, #%d]", cur_depth * 8);
+        emit("\tstr x11, [x29, #-8]");
+        emit("\tstr x29, [x9, #%d]", cur_depth * 8);
+    }
     int i = 0;
     for (Node *p = f->a; p; p = p->next)
         emit("\tstr w%d, [x29, #%d]", i++, p->sym->offset);
     gen_stmt(f->b, ret);
     emit("\tmov w0, #0");
     emit("%s:", ret);
-    gen_display_addr();
-    emit("\tldr x11, [x29, #-8]");
-    emit("\tstr x11, [x9, #%d]", cur_depth * 8);
+    if (static_link_reg) emit("\tldr x19, [x29, #-8]");
+    else {
+        gen_display_addr();
+        emit("\tldr x11, [x29, #-8]");
+        emit("\tstr x11, [x9, #%d]", cur_depth * 8);
+    }
     emit("\tmov sp, x29");
     emit("\tldp x29, x30, [sp], #16");
     emit("\tret");
@@ -1559,6 +1594,7 @@ typedef struct IR {
     Opr d, a, b;
     Symbol *sym;        /* IR_LOAD/STORE/LDX/STX owner */
     const char *name;   /* IR_CALL target / IR_PSTR literal label */
+    int callee_depth;   /* IR_CALL: lexical depth of the wend callee */
     int label;
     int nargs;
     Opr args[8];
@@ -1701,6 +1737,7 @@ static Opr lower_expr(Node *e) {
         }
         i = ir_emit(IR_CALL);
         i->name = e->mangled;
+        i->callee_depth = e->sym->depth;
         for (int k = 0; k < n; k++) i->args[k] = args[k];
         i->nargs = n;
         if (e->type.kind != TY_VOID) i->d = ov(new_vreg());
@@ -1925,7 +1962,9 @@ static void regalloc(void) {
     }
     qsort(order, (size_t)n, sizeof *order, by_start);
     int free_scratch = (1 << NSCRATCH) - 1;
-    int free_saved = (1 << NSAVED) - 1;
+    /* x19 carries the static chain when -fstatic-link-reg is on */
+    int free_saved = static_link_reg ? ((1 << NSAVED) - 1) & ~1
+                                     : (1 << NSAVED) - 1;
     int active[64];     /* vregs currently holding a register */
     int nactive = 0;
     for (int k = 0; k < n; k++) {
@@ -2124,7 +2163,9 @@ static void emit_ir(IR *i) {
             else if (vphys[a.v] >= 0) emit("\tmov w%d, %s", k, rn(vphys[a.v]));
             else gen_loadw(rn(k), "x29", -slot_off(a.v));
         }
+        gen_static_link_arg(i->callee_depth);
         emit("\tbl _%s", i->name);
+        gen_static_link_back(i->callee_depth);
         if (i->d.v) {
             if (vphys[i->d.v] >= 0) emit("\tmov %s, w0", rn(vphys[i->d.v]));
             else emit_store_dst(i, "w0");
@@ -2183,10 +2224,15 @@ static void gen_ir_func(Node *f) {
         emit_imm("x10", total);
         emit("\tsub sp, sp, x10");
     }
-    gen_display_addr();
-    emit("\tldr x11, [x9, #%d]", cur_depth * 8);
-    emit("\tstr x11, [x29, #-8]");
-    emit("\tstr x29, [x9, #%d]", cur_depth * 8);
+    if (static_link_reg) {
+        emit("\tstr x19, [x29, #-8]");
+        emit("\tmov x19, x29");
+    } else {
+        gen_display_addr();
+        emit("\tldr x11, [x9, #%d]", cur_depth * 8);
+        emit("\tstr x11, [x29, #-8]");
+        emit("\tstr x29, [x9, #%d]", cur_depth * 8);
+    }
     for (int k = 0; k < nsaved; k++) {
         char xr[8];
         sprintf(xr, "x%d", saved_regs[k]);
@@ -2204,9 +2250,12 @@ static void gen_ir_func(Node *f) {
         sprintf(xr, "x%d", saved_regs[k]);
         gen_loadw(xr, "x29", -(frame_base_size + 8 * (k + 1)));
     }
-    gen_display_addr();
-    emit("\tldr x11, [x29, #-8]");
-    emit("\tstr x11, [x9, #%d]", cur_depth * 8);
+    if (static_link_reg) emit("\tldr x19, [x29, #-8]");
+    else {
+        gen_display_addr();
+        emit("\tldr x11, [x29, #-8]");
+        emit("\tstr x11, [x9, #%d]", cur_depth * 8);
+    }
     emit("\tmov sp, x29");
     emit("\tldp x29, x30, [sp], #16");
     emit("\tret");
@@ -2766,13 +2815,15 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--dump-ast")) dump = 1;
         else if (!strcmp(argv[i], "-finstrument-print")) instrument_print = 1;
+        else if (!strcmp(argv[i], "-fstatic-link-reg")) static_link_reg = 1;
         else if (!strcmp(argv[i], "--wasm")) wasm = 1;
         else if (!strcmp(argv[i], "-O0")) opt_level = 0;
         else if (!strcmp(argv[i], "-o") && i+1 < argc) output = argv[++i];
         else if (!input && argv[i][0] != '-') input = argv[i];
         else goto usage;
     }
-    if (!input || (instrument_print && (dump || wasm))) goto usage;
+    if (!input || (instrument_print && (dump || wasm)) ||
+        (static_link_reg && wasm)) goto usage;
     FILE *in = fopen(input, "rb");
     if (!in) { perror(input); return 1; }
     if (fseek(in, 0, SEEK_END)) { perror(input); return 1; }
@@ -2810,6 +2861,6 @@ int main(int argc, char **argv) {
     if (ferror(out) || fclose(out)) { perror("wendc output"); return 1; }
     return 0;
 usage:
-    fprintf(stderr, "usage: wendc [--dump-ast] [--wasm] [-finstrument-print] [-O0] [-o path] source.wend\n");
+    fprintf(stderr, "usage: wendc [--dump-ast] [--wasm] [-finstrument-print] [-fstatic-link-reg] [-O0] [-o path] source.wend\n");
     return 1;
 }
