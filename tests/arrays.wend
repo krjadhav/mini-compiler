@@ -1,0 +1,1 @@
+fun main() { var a:int[2048]; var i:int=0; while i<4 { a[2044+i]=i*i; i=i+1; } println a[2047]; }

@@ -1,13 +1,19 @@
 CC = cc
 CFLAGS = -Wall -Wextra -std=c11 -O2
 
-wendc: wendc.c runtime.s
-	$(CC) $(CFLAGS) wendc.c -o wendc
+wendc: wendc.c
+	$(CC) $(CFLAGS) $< -o $@
 
-test: wendc
+runtime.o: runtime.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+test: wendc runtime.o
 	./tests/run_tests.sh
 
-clean:
-	rm -f wendc tests/*.bin examples/*.bin
+bench: wendc runtime.o
+	./bench/run.sh
 
-.PHONY: test clean
+clean:
+	rm -f wendc runtime.o tests/*.bin tests/*.gen.s examples/*.bin examples/*.gen.s
+
+.PHONY: test bench clean

@@ -1,0 +1,4 @@
+fun value(x:int):int {return x+1;}
+fun value(x:bool):int {if x {return 8;} else {return 9;}}
+fun value():int {return 4;}
+fun main() { println value(value())+value(false); }

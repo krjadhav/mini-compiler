@@ -1,0 +1,2 @@
+fun side():bool { println "called"; return true; }
+fun main() {println false and side(); println true or side(); println not false and side(); if false {println 0;} else {println 2;} }

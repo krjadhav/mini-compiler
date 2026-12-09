@@ -1,0 +1,2 @@
+fun outer(n:int):int { var x:int=n; fun inc():int { x=x+1; return x; } if n>0 { outer(n-1); } return inc(); }
+fun main() {println outer(5);}

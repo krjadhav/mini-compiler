@@ -1,7 +1,9 @@
 .local/
 .DS_Store
 *.o
-*.s
 wendc
+tests/*.gen.s
 tests/*.bin
+tests/err.log
+examples/*.gen.s
 examples/*.bin
