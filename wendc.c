@@ -245,6 +245,7 @@ struct Node {
     char *sval;         /* name or string text */
     char *mangled;      /* N_CALL: resolved target */
     Symbol *sym;        /* N_VAR / N_FUNC: resolved symbol */
+    int calls;          /* subtree may invoke a function */
     int op;             /* N_BINOP / N_UNOP operator (TokKind) */
 };
 
@@ -780,7 +781,7 @@ static void sema_block(Node *blk) {
     }
 }
 
-static Type sema_expr(Node *e) {
+static Type check_expr(Node *e) {
     switch (e->kind) {
     case N_INTLIT: e->type = ty_int; return e->type;
     case N_BOOLLIT: e->type = ty_bool; return e->type;
@@ -860,6 +861,12 @@ static Type sema_expr(Node *e) {
     return ty_int;
 }
 
+static Type sema_expr(Node *e) {
+    Type t = check_expr(e);
+    e->calls = e->kind == N_CALL || (e->a && e->a->calls) || (e->b && e->b->calls);
+    return t;
+}
+
 static void sema_func(Node *f, int depth) {
     FuncCtx ctx;
     ctx.sym = f->sym;
@@ -929,6 +936,8 @@ static Symbol *sema_program(Node *prog) {
 static FILE *out;
 static int label_ctr;
 static int cur_depth;
+static int temp_count;
+static int opt_level = 1;
 
 typedef struct StrLit {
     char *label;
@@ -1041,9 +1050,17 @@ static void gen_expr(Node *e) {
             break;
         }
         gen_expr(e->a);
-        emit("\tstr w0, [sp, #-16]!");
-        gen_expr(e->b);
-        emit("\tldr w1, [sp], #16");    /* w1 = left, w0 = right */
+        if (opt_level >= 1 && temp_count < 7 && !e->b->calls) {
+            int reg = 11 + temp_count++;
+            emit("\tmov w%d, w0", reg);
+            gen_expr(e->b);
+            emit("\tmov w1, w%d", reg);
+            temp_count--;
+        } else {
+            emit("\tstr w0, [sp, #-16]!");
+            gen_expr(e->b);
+            emit("\tldr w1, [sp], #16");
+        }
         switch (e->op) {
         case T_PLUS:    emit("\tadd w0, w1, w0"); break;
         case T_MINUS:   emit("\tsub w0, w1, w0"); break;
@@ -1249,6 +1266,7 @@ int main(int argc, char **argv) {
     int dump = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--dump-ast")) dump = 1;
+        else if (!strcmp(argv[i], "-O0")) opt_level = 0;
         else if (!strcmp(argv[i], "-o") && i+1 < argc) output = argv[++i];
         else if (!input && argv[i][0] != '-') input = argv[i];
         else goto usage;
