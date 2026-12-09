@@ -7,6 +7,7 @@
  */
 #include <ctype.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -937,7 +938,7 @@ static FILE *out;
 static int label_ctr;
 static int cur_depth;
 static int temp_count;
-static int opt_level = 2;
+static int opt_level = 3;
 
 typedef struct StrLit {
     char *label;
@@ -1280,6 +1281,45 @@ static void gen_program(Node *prog) {
     emit("\t.zerofill __DATA,__bss,_wend_display,%d,3", MAX_DEPTH * 8);
 }
 
+static int literal(Node *n) {
+    return n->kind == N_INTLIT || n->kind == N_BOOLLIT;
+}
+
+/* Evaluate using widened arithmetic, then truncate to a Wend word.
+ * AArch64 sdiv returns zero on division by zero, including at runtime. */
+static void fold_constants(Node *n) {
+    for (; n; n = n->next) {
+        fold_constants(n->a);
+        fold_constants(n->b);
+        fold_constants(n->c);
+        if (n->kind != N_BINOP && n->kind != N_UNOP) continue;
+        if (!literal(n->a) || (n->b && !literal(n->b))) continue;
+        int64_t l = n->a->ival, r = n->b ? n->b->ival : 0;
+        int64_t result;
+        switch (n->op) {
+        case T_PLUS: result = l+r; break;
+        case T_MINUS: result = n->b ? l-r : -l; break;
+        case T_STAR: result = l*r; break;
+        case T_SLASH: result = r ? l/r : 0; break;
+        case T_PERCENT: result = r ? l%r : l; break;
+        case T_AND: result = l && r; break;
+        case T_OR: result = l || r; break;
+        case T_NOT: result = !l; break;
+        case T_EQ: result = l==r; break;
+        case T_NE: result = l!=r; break;
+        case T_LT: result = l<r; break;
+        case T_LE: result = l<=r; break;
+        case T_GT: result = l>r; break;
+        case T_GE: result = l>=r; break;
+        default: continue;
+        }
+        n->ival = (int32_t)(uint32_t)result;
+        n->kind = n->type.kind == TY_BOOL ? N_BOOLLIT : N_INTLIT;
+        n->a = n->b = NULL;
+        n->op = 0;
+    }
+}
+
 static void dump_ast(Node *n, int depth) {
     static const char *names[] = {
         "function", "parameter", "block", "var", "assign", "if", "while",
@@ -1333,7 +1373,11 @@ int main(int argc, char **argv) {
     out = output ? fopen(output, "w") : stdout;
     if (!out) { perror(output); return 1; }
     if (dump) dump_ast(prog, 0);
-    else { gen_program(prog); flush_pending(); }
+    else {
+        if (opt_level >= 3) fold_constants(prog);
+        gen_program(prog);
+        flush_pending();
+    }
     if (ferror(out) || fclose(out)) { perror("wendc output"); return 1; }
     return 0;
 usage:

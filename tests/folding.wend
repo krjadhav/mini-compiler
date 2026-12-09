@@ -1,0 +1,8 @@
+fun main() {
+    println 2147483647 + 1;
+    println (2147483647 + 1) / -1;
+    println -7 % 4;
+    println 31 / 0;
+    println 31 % 0;
+    println (3*4+1 == 13) and not false;
+}
