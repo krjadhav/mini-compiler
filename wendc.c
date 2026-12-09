@@ -577,6 +577,8 @@ struct Symbol {
     int depth;          /* static nesting depth of owning function */
     int offset;         /* vars: byte offset from owning fp (negative) */
     int frame_size;     /* functions: total frame bytes (16-aligned) */
+    int captured;       /* vars: read or written by a nested function */
+    int vreg;           /* vars: assigned vreg + 1 in the IR backend */
     Node *funcdef;
     Symbol *next;
 };
@@ -616,11 +618,15 @@ static Symbol *add_symbol(const char *name, int line) {
     return s;
 }
 
-/* look up a variable (innermost scope wins) */
+/* look up a variable (innermost scope wins); a hit from a nested
+ * function marks the symbol captured, pinning it to the frame */
 static Symbol *lookup_var(const char *name) {
     for (Scope *sc = cur_scope; sc; sc = sc->parent)
         for (Symbol *s = sc->syms; s; s = s->next)
-            if (!s->is_func && strcmp(s->name, name) == 0) return s;
+            if (!s->is_func && strcmp(s->name, name) == 0) {
+                if (cur_func && s->depth < cur_func->depth) s->captured = 1;
+                return s;
+            }
     return NULL;
 }
 
@@ -941,7 +947,7 @@ static FILE *out;
 static int label_ctr;
 static int cur_depth;
 static int temp_count;
-static int opt_level = 5;
+static int opt_level = 6;
 
 typedef struct StrLit {
     char *label;
@@ -1512,6 +1518,710 @@ static void dse_program(Node *prog) {
         if (f->kind == N_FUNC) f->b = dse_run(f->b, 0, f->sym->depth);
 }
 
+/* ------------------------------------------------------------------ */
+/* IR backend with linear-scan register allocation (opt >= 6)          */
+/*                                                                     */
+/* Statements lower to 3-address IR over virtual registers. Locals no  */
+/* nested function captures are promoted to vregs alongside expression */
+/* temporaries; arrays and captured vars stay in the frame. Each vreg  */
+/* gets one [first touch, last touch] interval (non-SSA, so loops are  */
+/* covered conservatively). Values crossing a call allocate from       */
+/* callee-saved w19-w22, the rest from w11-w15; overflow spills to     */
+/* frame slots. x8-x10 and w16-w17 stay reserved for address and       */
+/* spill scratch, matching the naive backend's conventions.            */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int imm;            /* 1: immediate operand, 0: vreg */
+    long val;
+    int v;              /* vreg id, 1..nvreg */
+} Opr;
+
+static Opr ov(int v) { Opr o; o.imm = 0; o.val = 0; o.v = v; return o; }
+static Opr oi(long val) { Opr o; o.imm = 1; o.val = val; o.v = 0; return o; }
+
+enum { A_LSL = 1000, A_LSR, A_ASR, A_NEG, A_NOT };
+
+typedef enum {
+    IR_LDI, IR_MOV, IR_ARG, IR_ALU, IR_CMP, IR_LOAD, IR_STORE,
+    IR_LDX, IR_STX, IR_CALL, IR_PSTR, IR_LABEL, IR_B, IR_CBZ, IR_CBNZ,
+    IR_RET
+} IRKind;
+
+typedef struct IR {
+    IRKind kind;
+    int op;             /* T_PLUS.. / A_* / T_PRINT flag */
+    Opr d, a, b;
+    Symbol *sym;        /* IR_LOAD/STORE/LDX/STX owner */
+    const char *name;   /* IR_CALL target / IR_PSTR literal label */
+    int label;
+    int nargs;
+    Opr args[8];
+    struct IR *next;
+} IR;
+
+static IR *ir_head, **ir_tail;
+static int ir_pos;
+static int nvreg, iv_cap;
+static int *iv_start, *iv_end;
+static char *iv_isvar;
+static int *call_pos, ncall, ccap;
+static int *loop_lo, *loop_hi, nloops, lcap;
+static int ir_depth;
+static char ir_ret[32];
+
+static int new_vreg(void) {
+    nvreg++;
+    if (nvreg >= iv_cap) {
+        iv_cap = iv_cap ? iv_cap * 2 : 64;
+        iv_start = realloc(iv_start, (size_t)iv_cap * sizeof *iv_start);
+        iv_end = realloc(iv_end, (size_t)iv_cap * sizeof *iv_end);
+        iv_isvar = realloc(iv_isvar, (size_t)iv_cap);
+        if (!iv_start || !iv_end || !iv_isvar) { fprintf(stderr, "wendc: out of memory\n"); exit(1); }
+    }
+    iv_start[nvreg] = 1 << 30;
+    iv_end[nvreg] = -1;
+    iv_isvar[nvreg] = 0;
+    return nvreg;
+}
+
+static void touch(Opr o) {
+    if (o.imm || !o.v) return;
+    if (ir_pos < iv_start[o.v]) iv_start[o.v] = ir_pos;
+    if (ir_pos > iv_end[o.v]) iv_end[o.v] = ir_pos;
+}
+
+static IR *ir_seal(IR *i) {
+    touch(i->d); touch(i->a); touch(i->b);
+    for (int k = 0; k < i->nargs; k++) touch(i->args[k]);
+    if (i->kind == IR_CALL || i->kind == IR_PSTR) {
+        if (ncall == ccap) {
+            ccap = ccap ? ccap * 2 : 32;
+            call_pos = realloc(call_pos, (size_t)ccap * sizeof *call_pos);
+            if (!call_pos) { fprintf(stderr, "wendc: out of memory\n"); exit(1); }
+        }
+        call_pos[ncall++] = ir_pos;
+    }
+    return i;
+}
+
+static IR *ir_emit(IRKind k) {
+    IR *i = xalloc(sizeof *i);
+    i->kind = k;
+    *ir_tail = i;
+    ir_tail = &i->next;
+    ir_pos++;
+    return i;
+}
+
+static int promoted(Symbol *s) {
+    return s && !s->is_func && s->type.kind != TY_ARRAY &&
+           !s->captured && s->depth == ir_depth;
+}
+
+static int sym_vreg(Symbol *s) {
+    if (!s->vreg) {
+        s->vreg = new_vreg();
+        iv_isvar[s->vreg] = 1;
+    }
+    return s->vreg;
+}
+
+static int cmp_op(int op) {
+    return op == T_EQ || op == T_NE || op == T_LT ||
+           op == T_GT || op == T_LE || op == T_GE;
+}
+
+static Opr lower_expr(Node *e);
+
+static void lower_store(Symbol *sym, Node *rhs) {
+    Opr v = lower_expr(rhs);
+    IR *i;
+    if (promoted(sym)) {
+        i = ir_emit(v.imm ? IR_LDI : IR_MOV);
+        i->d = ov(sym_vreg(sym));
+        i->a = v;
+    } else {
+        i = ir_emit(IR_STORE);
+        i->sym = sym;
+        i->a = v;
+    }
+    ir_seal(i);
+}
+
+/* x / 2^sh with C truncation semantics, as IR */
+static Opr lower_shift_div(Opr a, int sh, int is_mod) {
+    IR *i;
+    int t = new_vreg();
+    i = ir_emit(IR_ALU); i->op = A_ASR; i->d = ov(t); i->a = a; i->b = oi(31); ir_seal(i);
+    int t2 = new_vreg();
+    i = ir_emit(IR_ALU); i->op = A_LSR; i->d = ov(t2); i->a = ov(t); i->b = oi(32 - sh); ir_seal(i);
+    int t3 = new_vreg();
+    i = ir_emit(IR_ALU); i->op = T_PLUS; i->d = ov(t3); i->a = a; i->b = ov(t2); ir_seal(i);
+    int q = new_vreg();
+    i = ir_emit(IR_ALU); i->op = A_ASR; i->d = ov(q); i->a = ov(t3); i->b = oi(sh); ir_seal(i);
+    if (!is_mod) return ov(q);
+    int m = new_vreg();
+    i = ir_emit(IR_ALU); i->op = A_LSL; i->d = ov(m); i->a = ov(q); i->b = oi(sh); ir_seal(i);
+    int r = new_vreg();
+    i = ir_emit(IR_ALU); i->op = T_MINUS; i->d = ov(r); i->a = a; i->b = ov(m); ir_seal(i);
+    return ov(r);
+}
+
+static Opr lower_expr(Node *e) {
+    IR *i;
+    switch (e->kind) {
+    case N_INTLIT: case N_BOOLLIT:
+        return oi(e->ival);
+    case N_VAR:
+        if (promoted(e->sym)) return ov(sym_vreg(e->sym));
+        i = ir_emit(IR_LOAD);
+        i->sym = e->sym;
+        i->d = ov(new_vreg());
+        return ir_seal(i)->d;
+    case N_INDEX: {
+        Opr idx = lower_expr(e->b);
+        i = ir_emit(IR_LDX);
+        i->sym = e->a->sym;
+        i->a = idx;
+        i->d = ov(new_vreg());
+        return ir_seal(i)->d;
+    }
+    case N_CALL: {
+        Opr args[8];
+        int n = 0;
+        for (Node *a = e->a; a; a = a->next) {
+            if (n == 8) error(e->line, "more than 8 call arguments");
+            args[n++] = lower_expr(a);
+        }
+        i = ir_emit(IR_CALL);
+        i->name = e->mangled;
+        for (int k = 0; k < n; k++) i->args[k] = args[k];
+        i->nargs = n;
+        if (e->type.kind != TY_VOID) i->d = ov(new_vreg());
+        return ir_seal(i)->d;
+    }
+    case N_BINOP: {
+        if (e->op == T_AND || e->op == T_OR) {
+            int d = new_vreg();
+            int n = label_ctr++;
+            i = ir_emit(IR_LDI); i->d = ov(d); i->a = oi(e->op == T_AND ? 0 : 1); ir_seal(i);
+            Opr a = lower_expr(e->a);
+            i = ir_emit(e->op == T_AND ? IR_CBZ : IR_CBNZ); i->a = a; i->label = n; ir_seal(i);
+            Opr b = lower_expr(e->b);
+            i = ir_emit(IR_MOV); i->d = ov(d); i->a = b; ir_seal(i);
+            i = ir_emit(IR_LABEL); i->label = n; ir_seal(i);
+            return ov(d);
+        }
+        if (opt_level >= 4 && e->b->kind == N_INTLIT &&
+            (e->op == T_STAR || e->op == T_SLASH || e->op == T_PERCENT)) {
+            long dv = e->b->ival;
+            if (dv > 0 && !(dv & (dv - 1))) {
+                int sh = 0;
+                while ((1L << sh) != dv) sh++;
+                Opr a = lower_expr(e->a);
+                if (!sh) {
+                    if (e->op != T_PERCENT) return a;
+                    i = ir_emit(IR_LDI); i->d = ov(new_vreg()); i->a = oi(0);
+                    return ir_seal(i)->d;
+                }
+                if (e->op == T_STAR) {
+                    i = ir_emit(IR_ALU); i->op = A_LSL; i->d = ov(new_vreg());
+                    i->a = a; i->b = oi(sh);
+                    return ir_seal(i)->d;
+                }
+                return lower_shift_div(a, sh, e->op == T_PERCENT);
+            }
+        }
+        Opr a = lower_expr(e->a);
+        Opr b = lower_expr(e->b);
+        if (e->op == T_PERCENT) {       /* a - (a / b) * b */
+            int q = new_vreg();
+            i = ir_emit(IR_ALU); i->op = T_SLASH; i->d = ov(q); i->a = a; i->b = b; ir_seal(i);
+            int m = new_vreg();
+            i = ir_emit(IR_ALU); i->op = T_STAR; i->d = ov(m); i->a = ov(q); i->b = b; ir_seal(i);
+            i = ir_emit(IR_ALU); i->op = T_MINUS; i->d = ov(new_vreg()); i->a = a; i->b = ov(m);
+            return ir_seal(i)->d;
+        }
+        i = ir_emit(cmp_op(e->op) ? IR_CMP : IR_ALU);
+        i->op = e->op;
+        i->d = ov(new_vreg());
+        i->a = a;
+        i->b = b;
+        return ir_seal(i)->d;
+    }
+    case N_UNOP: {
+        Opr a = lower_expr(e->a);
+        i = ir_emit(IR_ALU);
+        i->op = e->op == T_NOT ? A_NOT : A_NEG;
+        i->d = ov(new_vreg());
+        i->a = a;
+        return ir_seal(i)->d;
+    }
+    default:
+        error(e->line, "internal error: bad expression kind in IR lowering");
+    }
+    return oi(0);
+}
+
+static void lower_stmt(Node *s) {
+    IR *i;
+    switch (s->kind) {
+    case N_FUNC:
+        *emit_tail = s;                 /* emit after the current function */
+        emit_tail = &s->emit_next;
+        break;
+    case N_VARDECL:
+        if (s->a) lower_store(s->sym, s->a);
+        break;
+    case N_ASSIGN:
+        if (s->a->kind == N_VAR) {
+            lower_store(s->a->sym, s->b);
+        } else {
+            Opr val = lower_expr(s->b);
+            Opr idx = lower_expr(s->a->b);
+            i = ir_emit(IR_STX);
+            i->sym = s->a->a->sym;
+            i->a = idx;
+            i->b = val;
+            ir_seal(i);
+        }
+        break;
+    case N_IF: {
+        int n = label_ctr++;
+        int done = label_ctr++;
+        Opr c = lower_expr(s->a);
+        i = ir_emit(IR_CBZ); i->a = c; i->label = n; ir_seal(i);
+        lower_stmt(s->b);
+        if (s->c) {
+            i = ir_emit(IR_B); i->label = done; ir_seal(i);
+            i = ir_emit(IR_LABEL); i->label = n; ir_seal(i);
+            lower_stmt(s->c);
+            i = ir_emit(IR_LABEL); i->label = done; ir_seal(i);
+        } else {
+            i = ir_emit(IR_LABEL); i->label = n; ir_seal(i);
+        }
+        break;
+    }
+    case N_WHILE: {
+        int body = label_ctr++;
+        int cond = label_ctr++;
+        i = ir_emit(IR_B); i->label = cond; ir_seal(i);
+        i = ir_emit(IR_LABEL); i->label = body; ir_seal(i);
+        int lo = ir_pos;
+        lower_stmt(s->b);
+        i = ir_emit(IR_LABEL); i->label = cond; ir_seal(i);
+        Opr c = lower_expr(s->a);
+        i = ir_emit(IR_CBNZ); i->a = c; i->label = body; ir_seal(i);
+        if (nloops == lcap) {
+            lcap = lcap ? lcap * 2 : 16;
+            loop_lo = realloc(loop_lo, (size_t)lcap * sizeof *loop_lo);
+            loop_hi = realloc(loop_hi, (size_t)lcap * sizeof *loop_hi);
+            if (!loop_lo || !loop_hi) { fprintf(stderr, "wendc: out of memory\n"); exit(1); }
+        }
+        loop_lo[nloops] = lo;
+        loop_hi[nloops] = ir_pos;
+        nloops++;
+        break;
+    }
+    case N_RETURN: {
+        Opr v = oi(0);
+        int has = s->a != NULL;
+        if (has) v = lower_expr(s->a);
+        i = ir_emit(IR_RET);
+        if (has) i->a = v;
+        ir_seal(i);
+        break;
+    }
+    case N_PRINT:
+        if (s->a->kind == N_STRLIT) {
+            StrLit *lit = xalloc(sizeof *lit);
+            lit->label = xalloc(32);
+            sprintf(lit->label, "Lstr%d", label_ctr++);
+            lit->text = s->a->sval;
+            *strlits_tail = lit;
+            strlits_tail = &lit->next;
+            i = ir_emit(IR_PSTR);
+            i->name = lit->label;
+            i->op = s->op;
+            ir_seal(i);
+        } else {
+            Opr v = lower_expr(s->a);
+            i = ir_emit(IR_CALL);
+            static char rt[32];
+            snprintf(rt, sizeof rt, s->op ? "wend_print_%s" : "wend_println_%s",
+                     type_name(s->a->type));
+            i->name = xstrdup(rt);
+            i->args[0] = v;
+            i->nargs = 1;
+            ir_seal(i);
+        }
+        break;
+    case N_CALL: lower_expr(s); break;
+    case N_BLOCK:
+        for (Node *child = s->a; child; child = child->next)
+            lower_stmt(child);
+        break;
+    default: error(s->line, "internal error: bad statement in IR lowering");
+    }
+}
+
+/* ---- linear scan ---- */
+
+static int *vphys;      /* per vreg: physical reg number, or -1 spilled */
+static int *vslot;      /* per vreg: spill slot index */
+static int nspill, nsaved;
+static int saved_regs[4];
+
+static const int pool_scratch[] = { 11, 12, 13, 14, 15 };
+static const int pool_saved[] = { 19, 20, 21, 22 };
+#define NSCRATCH 5
+#define NSAVED 4
+
+static int crosses_call(int v) {
+    for (int k = 0; k < ncall; k++)
+        if (call_pos[k] > iv_start[v] && call_pos[k] < iv_end[v]) return 1;
+    return 0;
+}
+
+static int by_start(const void *pa, const void *pb) {
+    int a = *(const int *)pa, b = *(const int *)pb;
+    return iv_start[a] - iv_start[b];
+}
+
+static void regalloc(void) {
+    vphys = realloc(vphys, (size_t)(nvreg + 1) * sizeof *vphys);
+    vslot = realloc(vslot, (size_t)(nvreg + 1) * sizeof *vslot);
+    if (!vphys || !vslot) { fprintf(stderr, "wendc: out of memory\n"); exit(1); }
+    /* A variable vreg touched anywhere inside a loop is live around
+     * the back edge (the next iteration re-reads it), so it holds its
+     * register for the whole loop span. Expression temporaries are
+     * defined and consumed within one statement and never carried, so
+     * they keep their short intervals. Iterate to a fixpoint so loop
+     * nesting needs no ordering. */
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (int v = 1; v <= nvreg; v++) {
+            if (iv_end[v] < 0 || !iv_isvar[v]) continue;
+            for (int l = 0; l < nloops; l++) {
+                if (iv_start[v] > loop_hi[l] || iv_end[v] < loop_lo[l]) continue;
+                if (iv_start[v] > loop_lo[l]) { iv_start[v] = loop_lo[l]; changed = 1; }
+                if (iv_end[v] < loop_hi[l]) { iv_end[v] = loop_hi[l]; changed = 1; }
+            }
+        }
+    }
+    nspill = nsaved = 0;
+    int *order = xalloc((size_t)(nvreg + 1) * sizeof *order);
+    int n = 0;
+    for (int v = 1; v <= nvreg; v++) {
+        vphys[v] = -1;
+        vslot[v] = -1;
+        if (iv_end[v] >= 0) order[n++] = v;
+    }
+    qsort(order, (size_t)n, sizeof *order, by_start);
+    int free_scratch = (1 << NSCRATCH) - 1;
+    int free_saved = (1 << NSAVED) - 1;
+    int active[64];     /* vregs currently holding a register */
+    int nactive = 0;
+    for (int k = 0; k < n; k++) {
+        int v = order[k];
+        /* expire intervals that ended before this one starts */
+        for (int j = 0; j < nactive; j++) {
+            int u = active[j];
+            if (iv_end[u] >= iv_start[v]) continue;
+            int p = vphys[u];
+            for (int r = 0; r < NSCRATCH; r++)
+                if (pool_scratch[r] == p) free_scratch |= 1 << r;
+            for (int r = 0; r < NSAVED; r++)
+                if (pool_saved[r] == p) free_saved |= 1 << r;
+            active[j] = active[--nactive];
+            j--;
+        }
+        /* Call-crossing values must live in callee-saved registers or
+         * spill. Other variables prefer callee-saved too, keeping the
+         * small scratch pool free for the short expression temporaries
+         * that dominate loop bodies. */
+        int crossing = crosses_call(v);
+        int got = -1;
+        const int *pools[2];
+        int sizes[2];
+        int *masks[2];
+        int np = 0;
+        if (crossing) {
+            pools[np] = pool_saved; sizes[np] = NSAVED; masks[np++] = &free_saved;
+        } else if (iv_isvar[v]) {
+            pools[np] = pool_saved; sizes[np] = NSAVED; masks[np++] = &free_saved;
+            pools[np] = pool_scratch; sizes[np] = NSCRATCH; masks[np++] = &free_scratch;
+        } else {
+            pools[np] = pool_scratch; sizes[np] = NSCRATCH; masks[np++] = &free_scratch;
+            pools[np] = pool_saved; sizes[np] = NSAVED; masks[np++] = &free_saved;
+        }
+        for (int p = 0; p < np && got < 0; p++)
+            for (int r = 0; r < sizes[p]; r++)
+                if (*masks[p] & (1 << r)) {
+                    got = pools[p][r];
+                    *masks[p] &= ~(1 << r);
+                    break;
+                }
+        if (got < 0) {
+            vslot[v] = nspill++;
+            continue;
+        }
+        vphys[v] = got;
+        int is_saved = 0;
+        for (int r = 0; r < NSAVED; r++) if (pool_saved[r] == got) is_saved = 1;
+        if (is_saved) {
+            int seen = 0;
+            for (int r = 0; r < nsaved; r++) if (saved_regs[r] == got) seen = 1;
+            if (!seen) saved_regs[nsaved++] = got;
+        }
+        if (nactive < 64) active[nactive++] = v;
+        /* beyond 64 concurrent intervals, expiring stops: safe but
+         * conservative — everything later spills */
+    }
+}
+
+/* ---- emission ---- */
+
+static char *rn(int reg) {
+    static char bufs[8][8];
+    static int bi;
+    char *b = bufs[bi++ & 7];
+    sprintf(b, "w%d", reg);
+    return b;
+}
+
+static int frame_base_size;     /* sema frame bytes, set per function */
+
+static int slot_off(int v) {
+    return frame_base_size + 8 * nsaved + 4 * (vslot[v] + 1);
+}
+
+/* materialize an operand; tmp (16 or 17) is clobbered when a load or
+ * immediate synthesis is needed */
+static const char *opr(Opr o, int tmp) {
+    if (o.imm) { emit_imm(rn(tmp), o.val); return rn(tmp); }
+    if (vphys[o.v] >= 0) return rn(vphys[o.v]);
+    gen_loadw(rn(tmp), "x29", -slot_off(o.v));
+    return rn(tmp);
+}
+
+static void emit_store_dst(IR *i, const char *val) {
+    if (vphys[i->d.v] < 0) gen_storew(val, "x29", -slot_off(i->d.v));
+}
+
+static const char *cond_code(int op) {
+    switch (op) {
+    case T_EQ: return "eq";
+    case T_NE: return "ne";
+    case T_LT: return "lt";
+    case T_GT: return "gt";
+    case T_LE: return "le";
+    default:   return "ge";
+    }
+}
+
+static void emit_ir(IR *i) {
+    switch (i->kind) {
+    case IR_LDI: case IR_MOV:
+        if (i->a.imm) {
+            if (vphys[i->d.v] >= 0) emit_imm(rn(vphys[i->d.v]), i->a.val);
+            else { emit_imm("w16", i->a.val); emit_store_dst(i, "w16"); }
+        } else if (vphys[i->d.v] >= 0) {
+            if (vphys[i->a.v] >= 0) emit("\tmov %s, %s", rn(vphys[i->d.v]), rn(vphys[i->a.v]));
+            else gen_loadw(rn(vphys[i->d.v]), "x29", -slot_off(i->a.v));
+        } else {
+            if (vphys[i->a.v] >= 0) emit_store_dst(i, rn(vphys[i->a.v]));
+            else { gen_loadw("w16", "x29", -slot_off(i->a.v)); emit_store_dst(i, "w16"); }
+        }
+        break;
+    case IR_ARG:
+        if (vphys[i->d.v] >= 0) emit("\tmov %s, w%d", rn(vphys[i->d.v]), i->op);
+        else emit_store_dst(i, rn(i->op));
+        break;
+    case IR_ALU: {
+        const char *A = opr(i->a, 16);
+        const char *D = vphys[i->d.v] >= 0 ? rn(vphys[i->d.v]) : "w16";
+        if (i->op == A_NEG) {
+            emit("\tneg %s, %s", D, A);
+        } else if (i->op == A_NOT) {
+            emit("\tcmp %s, #0", A);
+            emit("\tcset %s, eq", D);
+        } else {
+            long bv = i->b.val;
+            int imm_ok = i->b.imm &&
+                (i->op == T_PLUS || i->op == T_MINUS ? bv >= 0 && bv <= 4095 :
+                 i->op == A_LSL || i->op == A_LSR || i->op == A_ASR ? bv >= 0 && bv <= 31 : 0);
+            if (imm_ok) {
+                const char *opc =
+                    i->op == A_LSL ? "lsl" : i->op == A_LSR ? "lsr" :
+                    i->op == A_ASR ? "asr" : i->op == T_PLUS ? "add" : "sub";
+                emit("\t%s %s, %s, #%ld", opc, D, A, bv);
+            } else {
+                const char *B = opr(i->b, 17);
+                const char *opc =
+                    i->op == T_PLUS ? "add" : i->op == T_MINUS ? "sub" :
+                    i->op == T_STAR ? "mul" : i->op == T_SLASH ? "sdiv" :
+                    i->op == A_LSL ? "lsl" : i->op == A_LSR ? "lsr" : "asr";
+                emit("\t%s %s, %s, %s", opc, D, A, B);
+            }
+        }
+        emit_store_dst(i, D);
+        break;
+    }
+    case IR_CMP: {
+        const char *A = opr(i->a, 16);
+        if (i->b.imm && i->b.val >= 0 && i->b.val <= 4095) {
+            emit("\tcmp %s, #%ld", A, i->b.val);
+        } else {
+            const char *B = opr(i->b, 17);
+            emit("\tcmp %s, %s", A, B);
+        }
+        const char *D = vphys[i->d.v] >= 0 ? rn(vphys[i->d.v]) : "w16";
+        emit("\tcset %s, %s", D, cond_code(i->op));
+        emit_store_dst(i, D);
+        break;
+    }
+    case IR_LOAD: {
+        gen_frame_base(i->sym);
+        const char *D = vphys[i->d.v] >= 0 ? rn(vphys[i->d.v]) : "w16";
+        gen_loadw(D, "x9", i->sym->offset);
+        emit_store_dst(i, D);
+        break;
+    }
+    case IR_STORE: {
+        const char *S = opr(i->a, 16);
+        gen_frame_base(i->sym);
+        gen_storew(S, "x9", i->sym->offset);
+        break;
+    }
+    case IR_LDX: {
+        const char *I = opr(i->a, 17);
+        gen_frame_base(i->sym);
+        gen_addr("x9", "x9", i->sym->offset);
+        const char *D = vphys[i->d.v] >= 0 ? rn(vphys[i->d.v]) : "w16";
+        emit("\tldr %s, [x9, %s, uxtw #2]", D, I);
+        emit_store_dst(i, D);
+        break;
+    }
+    case IR_STX: {
+        const char *V = opr(i->b, 16);
+        const char *I = opr(i->a, 17);
+        gen_frame_base(i->sym);
+        gen_addr("x9", "x9", i->sym->offset);
+        emit("\tstr %s, [x9, %s, uxtw #2]", V, I);
+        break;
+    }
+    case IR_CALL: {
+        for (int k = 0; k < i->nargs; k++) {
+            Opr a = i->args[k];
+            if (a.imm) emit_imm(rn(k), a.val);
+            else if (vphys[a.v] >= 0) emit("\tmov w%d, %s", k, rn(vphys[a.v]));
+            else gen_loadw(rn(k), "x29", -slot_off(a.v));
+        }
+        emit("\tbl _%s", i->name);
+        if (i->d.v) {
+            if (vphys[i->d.v] >= 0) emit("\tmov %s, w0", rn(vphys[i->d.v]));
+            else emit_store_dst(i, "w0");
+        }
+        break;
+    }
+    case IR_PSTR:
+        emit("\tadrp x0, %s@PAGE", i->name);
+        emit("\tadd x0, x0, %s@PAGEOFF", i->name);
+        emit("\tbl _wend_print%s_str", i->op ? "" : "ln");
+        break;
+    case IR_LABEL: emit("Li%d:", i->label); break;
+    case IR_B: emit("\tb Li%d", i->label); break;
+    case IR_CBZ: emit("\tcbz %s, Li%d", opr(i->a, 16), i->label); break;
+    case IR_CBNZ: emit("\tcbnz %s, Li%d", opr(i->a, 16), i->label); break;
+    case IR_RET:
+        if (i->a.imm) emit_imm("w0", i->a.val);
+        else if (i->a.v) {
+            if (vphys[i->a.v] >= 0) emit("\tmov w0, %s", rn(vphys[i->a.v]));
+            else gen_loadw("w0", "x29", -slot_off(i->a.v));
+        } else emit("\tmov w0, #0");
+        emit("\tb %s", ir_ret);
+        break;
+    }
+}
+
+static void gen_ir_func(Node *f) {
+    ir_head = NULL;
+    ir_tail = &ir_head;
+    ir_pos = 0;
+    nvreg = 0;
+    ncall = 0;
+    nloops = 0;
+    ir_depth = f->sym->depth;
+    cur_depth = f->sym->depth;
+    snprintf(ir_ret, sizeof ir_ret, "Lret%d", label_ctr++);
+    int pi = 0;
+    for (Node *p = f->a; p; p = p->next, pi++) {
+        if (promoted(p->sym)) {
+            IR *i = ir_emit(IR_ARG);
+            i->d = ov(sym_vreg(p->sym));
+            i->op = pi;
+            ir_seal(i);
+        }
+    }
+    lower_stmt(f->b);
+    regalloc();
+    frame_base_size = f->sym->frame_size;
+    int total = (frame_base_size + 8 * nsaved + 4 * nspill + 15) & ~15;
+    emit("\t.p2align 2");
+    emit("_%s:", f->sym->mangled);
+    emit("\tstp x29, x30, [sp, #-16]!");
+    emit("\tmov x29, sp");
+    if (total <= 4095) emit("\tsub sp, sp, #%d", total);
+    else {
+        emit_imm("x10", total);
+        emit("\tsub sp, sp, x10");
+    }
+    gen_display_addr();
+    emit("\tldr x11, [x9, #%d]", cur_depth * 8);
+    emit("\tstr x11, [x29, #-8]");
+    emit("\tstr x29, [x9, #%d]", cur_depth * 8);
+    for (int k = 0; k < nsaved; k++) {
+        char xr[8];
+        sprintf(xr, "x%d", saved_regs[k]);
+        gen_storew(xr, "x29", -(frame_base_size + 8 * (k + 1)));
+    }
+    pi = 0;
+    for (Node *p = f->a; p; p = p->next, pi++)
+        if (!promoted(p->sym))
+            gen_storew(rn(pi), "x29", p->sym->offset);
+    for (IR *i = ir_head; i; i = i->next) emit_ir(i);
+    emit("\tmov w0, #0");
+    emit("%s:", ir_ret);
+    for (int k = 0; k < nsaved; k++) {
+        char xr[8];
+        sprintf(xr, "x%d", saved_regs[k]);
+        gen_loadw(xr, "x29", -(frame_base_size + 8 * (k + 1)));
+    }
+    gen_display_addr();
+    emit("\tldr x11, [x29, #-8]");
+    emit("\tstr x11, [x9, #%d]", cur_depth * 8);
+    emit("\tmov sp, x29");
+    emit("\tldp x29, x30, [sp], #16");
+    emit("\tret");
+}
+
+static void gen_ir_program(Node *prog) {
+    emit("\t.section __TEXT,__text,regular,pure_instructions");
+    emit("\t.globl _main");
+    for (Node *f = prog->a; f; f = f->next) gen_ir_func(f);
+    for (Node *f = emit_queue; f; f = f->emit_next) gen_ir_func(f);
+    if (strlits) emit("\t.section __TEXT,__cstring,cstring_literals");
+    for (StrLit *s = strlits; s; s = s->next) {
+        emit("%s:", s->label);
+        for (const unsigned char *p = (unsigned char *)s->text; *p; p++)
+            emit("\t.byte %u", *p);
+        emit("\t.byte 0");
+    }
+    emit("\t.zerofill __DATA,__bss,_wend_display,%d,3", MAX_DEPTH * 8);
+}
+
 static void dump_ast(Node *n, int depth) {
     static const char *names[] = {
         "function", "parameter", "block", "var", "assign", "if", "while",
@@ -1568,7 +2278,11 @@ int main(int argc, char **argv) {
     else {
         if (opt_level >= 3) fold_constants(prog);
         if (opt_level >= 5) dse_program(prog);
-        gen_program(prog);
+        if (opt_level >= 6) {
+            gen_ir_program(prog);
+        } else {
+            gen_program(prog);
+        }
         flush_pending();
     }
     if (ferror(out) || fclose(out)) { perror("wendc output"); return 1; }
