@@ -1,0 +1,14 @@
+fun main() {
+    var x: int = 41;
+    fun inner(): int { return x + 1; }
+    println inner();
+    x = 7;
+    var y: int = 1;
+    y = 2;
+    println y;
+    var z: int = 0;
+    if y > 0 {
+        z = 5;
+    }
+    println z;
+}

@@ -938,7 +938,7 @@ static FILE *out;
 static int label_ctr;
 static int cur_depth;
 static int temp_count;
-static int opt_level = 4;
+static int opt_level = 5;
 
 typedef struct StrLit {
     char *label;
@@ -1344,6 +1344,171 @@ static void fold_constants(Node *n) {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* dead-store elimination: per-basic-block backward sweep. A store to  */
+/* a local scalar is dropped when it is overwritten before any read.   */
+/* Calls and control-flow edges are barriers: a nested function can    */
+/* read this frame's locals through the display, so nothing before a   */
+/* barrier is assumed dead. At return and at fall-through the locals   */
+/* are dead, which seeds the sweep.                                    */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    Symbol **set;           /* live symbols, or killed ones when all=1 */
+    int n, cap;
+    int all;                /* 1: everything live except the set */
+    int depth;              /* static depth of the function scanned */
+} DseState;
+
+static DseState dse;
+
+static DseState dse_push(int all, int depth) {
+    DseState saved = dse;
+    dse.set = NULL;
+    dse.n = dse.cap = 0;
+    dse.all = all;
+    if (depth >= 0) dse.depth = depth;
+    return saved;
+}
+
+static void dse_pop(DseState saved) {
+    free(dse.set);
+    dse = saved;
+}
+
+static int dse_trackable(Symbol *s) {
+    return s && !s->is_func && s->type.kind != TY_ARRAY && s->depth == dse.depth;
+}
+
+static int dse_find(Symbol *s) {
+    for (int i = 0; i < dse.n; i++) if (dse.set[i] == s) return 1;
+    return 0;
+}
+
+static void dse_add(Symbol *s) {
+    if (dse_find(s)) return;
+    if (dse.n == dse.cap) {
+        dse.cap = dse.cap ? dse.cap * 2 : 16;
+        dse.set = realloc(dse.set, (size_t)dse.cap * sizeof *dse.set);
+        if (!dse.set) { fprintf(stderr, "wendc: out of memory\n"); exit(1); }
+    }
+    dse.set[dse.n++] = s;
+}
+
+static void dse_remove(Symbol *s) {
+    for (int i = 0; i < dse.n; i++)
+        if (dse.set[i] == s) { dse.set[i] = dse.set[--dse.n]; return; }
+}
+
+static int dse_live(Symbol *s) { return dse.all ? !dse_find(s) : dse_find(s); }
+static void dse_def(Symbol *s) { if (dse.all) dse_add(s); else dse_remove(s); }
+static void dse_read(Symbol *s) { if (dse.all) dse_remove(s); else dse_add(s); }
+
+static void dse_barrier(void) { dse.all = 1; dse.n = 0; }
+
+static void dse_reads(Node *n) {
+    if (!n) return;
+    if (n->kind == N_VAR && dse_trackable(n->sym)) dse_read(n->sym);
+    for (Node *c = n->a; c; c = c->next) dse_reads(c);
+    dse_reads(n->b);
+    dse_reads(n->c);
+}
+
+/* Handle a scalar store. Returns 1 if the statement carrying it is dead. */
+static int dse_store(Symbol *s, int rhs_calls) {
+    if (!dse_trackable(s)) return 0;
+    if (!dse_live(s) && !rhs_calls) return 1;
+    dse_def(s);
+    return 0;
+}
+
+static Node *dse_scan(Node *);
+
+/* Scan one function body or nested statement with fresh state, then
+ * restore the enclosing sweep. A body emptied by elimination becomes
+ * an empty block so codegen still has a node to visit. */
+static Node *dse_run(Node *s, int all, int depth) {
+    DseState saved = dse_push(all, depth);
+    Node *r;
+    if (s->kind == N_BLOCK) {
+        s->a = dse_scan(s->a);
+        r = s;
+    } else {
+        Node *next = s->next;
+        s->next = NULL;
+        r = dse_scan(s);
+        if (r) r->next = next;
+    }
+    if (!r) r = node(N_BLOCK, s->line);
+    dse_pop(saved);
+    return r;
+}
+
+static Node *dse_scan(Node *list) {
+    if (!list) return NULL;
+    list->next = dse_scan(list->next);      /* sweep backward */
+    switch (list->kind) {
+    case N_FUNC:
+        list->b = dse_run(list->b, 0, list->sym->depth);
+        break;
+    case N_VARDECL:
+        if (list->a) {
+            if (dse_store(list->sym, list->a->calls)) return list->next;
+            dse_reads(list->a);
+            if (list->a->calls) dse_barrier();
+        } else if (dse_trackable(list->sym)) {
+            dse_def(list->sym);
+        }
+        break;
+    case N_ASSIGN:
+        if (list->a->kind == N_VAR) {
+            if (dse_store(list->a->sym, list->b->calls)) return list->next;
+        } else {                            /* index target: kept, but its
+                                             * index expression may call */
+            dse_reads(list->a->b);
+            if (list->a->b->calls) dse_barrier();
+        }
+        dse_reads(list->b);
+        if (list->b->calls) dse_barrier();
+        break;
+    case N_PRINT:
+        dse_reads(list->a);
+        if (list->a->calls) dse_barrier();
+        break;
+    case N_CALL:
+        dse_reads(list);
+        dse_barrier();
+        break;
+    case N_RETURN:
+        dse.all = 0;                        /* locals die at return */
+        dse.n = 0;
+        dse_reads(list->a);
+        if (list->a && list->a->calls) dse_barrier();
+        break;
+    case N_IF:
+        list->b = dse_run(list->b, 1, -1);
+        if (list->c) list->c = dse_run(list->c, 1, -1);
+        dse_reads(list->a);
+        dse_barrier();
+        break;
+    case N_WHILE:
+        list->b = dse_run(list->b, 1, -1);
+        dse_reads(list->a);
+        dse_barrier();
+        break;
+    case N_BLOCK:
+        return dse_run(list, 1, -1);
+    default:
+        break;
+    }
+    return list;
+}
+
+static void dse_program(Node *prog) {
+    for (Node *f = prog->a; f; f = f->next)
+        if (f->kind == N_FUNC) f->b = dse_run(f->b, 0, f->sym->depth);
+}
+
 static void dump_ast(Node *n, int depth) {
     static const char *names[] = {
         "function", "parameter", "block", "var", "assign", "if", "while",
@@ -1399,6 +1564,7 @@ int main(int argc, char **argv) {
     if (dump) dump_ast(prog, 0);
     else {
         if (opt_level >= 3) fold_constants(prog);
+        if (opt_level >= 5) dse_program(prog);
         gen_program(prog);
         flush_pending();
     }
