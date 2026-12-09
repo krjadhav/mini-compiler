@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="320" viewBox="0 0 720 320" role="img" aria-labelledby="title">
+  <title id="title">The wendc compile pipeline: lexer, parser, sema, then codegen, with optimization gates</title>
+  <rect width="720" height="320" rx="8" fill="#101923"/>
+  <g font-family="monospace" font-size="13" fill="#d8e2ec">
+    <text x="24" y="34" fill="#8fa3b8">tests/foo.wend</text>
+    <path d="M 142 40 L 158 40" stroke="#8fa3b8" stroke-width="1.5"/>
+    <path d="M 158 40 l -6 -4 v 8 z" fill="#8fa3b8"/>
+
+    <g stroke="#3e5c76" fill="#182b3a">
+      <rect x="160" y="18" width="104" height="44" rx="6"/>
+      <rect x="300" y="18" width="104" height="44" rx="6"/>
+      <rect x="440" y="18" width="104" height="44" rx="6"/>
+      <rect x="580" y="18" width="112" height="44" rx="6"/>
+    </g>
+    <g fill="#d8e2ec" text-anchor="middle">
+      <text x="212" y="44">lexer</text>
+      <text x="352" y="44">parser</text>
+      <text x="492" y="44">sema</text>
+      <text x="636" y="44">codegen</text>
+    </g>
+    <g stroke="#8fa3b8" stroke-width="1.5" fill="none">
+      <path d="M 264 40 L 298 40"/><path d="M 298 40 l -6 -4 v 8 z" fill="#8fa3b8"/>
+      <path d="M 404 40 L 438 40"/><path d="M 438 40 l -6 -4 v 8 z" fill="#8fa3b8"/>
+      <path d="M 544 40 L 578 40"/><path d="M 578 40 l -6 -4 v 8 z" fill="#8fa3b8"/>
+    </g>
+    <g fill="#8fa3b8" font-size="12">
+      <text x="212" y="80" text-anchor="middle">tokens</text>
+      <text x="352" y="80" text-anchor="middle">AST nodes</text>
+      <text x="492" y="80" text-anchor="middle">scopes, types,</text>
+      <text x="636" y="80" text-anchor="middle">one asm line</text>
+      <text x="212" y="96" text-anchor="middle">(one ahead)</text>
+      <text x="352" y="96" text-anchor="middle">(arena)</text>
+      <text x="492" y="96" text-anchor="middle">frame offsets</text>
+      <text x="636" y="96" text-anchor="middle">at a time</text>
+    </g>
+    <text x="636" y="120" fill="#d8e2ec" font-size="12" text-anchor="middle">foo.s / foo.wasm</text>
+
+    <text x="24" y="160" fill="#b5e7da">optimizations (sema + codegen gates, -O0 disables all)</text>
+    <g fill="#d8e2ec" font-size="13">
+      <text x="40" y="188">fold_constants        <tspan fill="#8fa3b8">opt &gt;= 3</tspan></text>
+      <text x="40" y="212">strength reduction    <tspan fill="#8fa3b8">opt &gt;= 4 (power-of-two *, /, %)</tspan></text>
+      <text x="40" y="236">dead-store elim       <tspan fill="#8fa3b8">opt &gt;= 5</tspan></text>
+      <text x="40" y="260">register allocation   <tspan fill="#8fa3b8">opt &gt;= 6 (linear scan over 3-address IR)</tspan></text>
+    </g>
+
+    <text x="24" y="298" fill="#8fa3b8" font-size="12">foo.s + runtime.o --cc--> foo&#160;&#160;&#160;(driver shells out to the system compiler)</text>
+  </g>
+</svg>

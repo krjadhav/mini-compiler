@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="430" viewBox="0 0 720 430" role="img" aria-labelledby="title">
+  <title id="title">The display array links a nested function to its enclosing stack frames</title>
+  <rect width="720" height="430" rx="8" fill="#101923"/>
+  <g font-family="monospace" font-size="13" fill="#d8e2ec">
+    <text x="24" y="32" fill="#b5e7da">_wend_display (global, one 8-byte entry per nesting depth)</text>
+
+    <g stroke="#3e5c76" fill="#182b3a">
+      <rect x="40" y="52" width="150" height="34"/>
+      <rect x="40" y="86" width="150" height="34"/>
+      <rect x="40" y="120" width="150" height="34"/>
+    </g>
+    <g text-anchor="middle">
+      <text x="115" y="74" fill="#d8e2ec">[0]</text>
+      <text x="115" y="108" fill="#d8e2ec">[1]</text>
+      <text x="115" y="142" fill="#d8e2ec">[2]</text>
+    </g>
+    <text x="60" y="200" fill="#8fa3b8">each function saves the old</text>
+    <text x="60" y="218" fill="#8fa3b8">entry at [fp-8] and stores</text>
+    <text x="60" y="236" fill="#8fa3b8">its own fp before running</text>
+
+    <g stroke="#3e5c76" fill="#182b3a">
+      <rect x="300" y="52" width="300" height="76" rx="4"/>
+      <rect x="300" y="140" width="300" height="76" rx="4"/>
+      <rect x="300" y="228" width="300" height="76" rx="4"/>
+    </g>
+    <g fill="#d8e2ec">
+      <text x="316" y="74">main's frame (depth 0)</text>
+      <text x="316" y="110" fill="#8fa3b8">saved display[0] at [fp-8]</text>
+      <text x="316" y="162">inner's frame (depth 1)</text>
+      <text x="316" y="198" fill="#8fa3b8">saved display[1] at [fp-8]</text>
+      <text x="316" y="250">deepest frame (depth 2)</text>
+      <text x="316" y="286" fill="#8fa3b8">saved display[2] at [fp-8]</text>
+    </g>
+
+    <g stroke="#b5e7da" stroke-width="1.5" fill="none">
+      <path d="M 190 69 C 240 69 250 72 298 74"/>
+      <path d="M 190 103 C 250 103 240 160 298 162"/>
+      <path d="M 190 137 C 270 137 250 248 298 250"/>
+    </g>
+    <g fill="#b5e7da">
+      <path d="M 298 74 l -7 -4 v 8 z"/>
+      <path d="M 298 162 l -7 -4 v 8 z"/>
+      <path d="M 298 250 l -7 -4 v 8 z"/>
+    </g>
+
+    <text x="24" y="342" fill="#b5e7da">reading a var two levels out is one indexed load plus the local load:</text>
+    <g fill="#d8e2ec">
+      <text x="40" y="368">adrp/ldr  x9, _wend_display   <tspan fill="#8fa3b8">; x9 = &amp;display[0]</tspan></text>
+      <text x="40" y="390">ldr       x9, [x9, #16]       <tspan fill="#8fa3b8">; x9 = frame at depth 2</tspan></text>
+      <text x="40" y="412">ldr       w0, [x9, #-offset]  <tspan fill="#8fa3b8">; the local itself</tspan></text>
+    </g>
+  </g>
+</svg>
