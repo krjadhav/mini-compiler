@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="510" height="350" viewBox="0 0 510 350" role="img" aria-labelledby="title">
+  <title id="title">Mandelbrot set rendered by the Wend example</title>
+  <rect width="510" height="350" rx="8" fill="#101923"/>
+  <g font-family="monospace" font-size="13" fill="#b5e7da">
+    <text x="22" y="25" textLength="466" lengthAdjust="spacingAndGlyphs">...................................................</text>
+    <text x="22" y="37.5" textLength="466" lengthAdjust="spacingAndGlyphs">....................................#-.............</text>
+    <text x="22" y="50" textLength="466" lengthAdjust="spacingAndGlyphs">...................................--+-+#..........</text>
+    <text x="22" y="62.5" textLength="466" lengthAdjust="spacingAndGlyphs">..................................---##+--.........</text>
+    <text x="22" y="75" textLength="466" lengthAdjust="spacingAndGlyphs">...............................----+#####--........</text>
+    <text x="22" y="87.5" textLength="466" lengthAdjust="spacingAndGlyphs">...........................-------++####++-----#...</text>
+    <text x="22" y="100" textLength="466" lengthAdjust="spacingAndGlyphs">.........................---+##+############+++++..</text>
+    <text x="22" y="112.5" textLength="466" lengthAdjust="spacingAndGlyphs">.......................----++###################--.</text>
+    <text x="22" y="125" textLength="466" lengthAdjust="spacingAndGlyphs">..............-+----------+#####################-+.</text>
+    <text x="22" y="137.5" textLength="466" lengthAdjust="spacingAndGlyphs">.............--++#++#++--+######################+--</text>
+    <text x="22" y="150" textLength="466" lengthAdjust="spacingAndGlyphs">............---+########+########################-.</text>
+    <text x="22" y="162.5" textLength="466" lengthAdjust="spacingAndGlyphs">......------+++#################################--.</text>
+    <text x="22" y="175" textLength="466" lengthAdjust="spacingAndGlyphs">##############################################+---.</text>
+    <text x="22" y="187.5" textLength="466" lengthAdjust="spacingAndGlyphs">......------+++#################################--.</text>
+    <text x="22" y="200" textLength="466" lengthAdjust="spacingAndGlyphs">............---+########+########################-.</text>
+    <text x="22" y="212.5" textLength="466" lengthAdjust="spacingAndGlyphs">.............--++#++#++--+######################+--</text>
+    <text x="22" y="225" textLength="466" lengthAdjust="spacingAndGlyphs">..............-+----------+#####################-+.</text>
+    <text x="22" y="237.5" textLength="466" lengthAdjust="spacingAndGlyphs">.......................----++###################--.</text>
+    <text x="22" y="250" textLength="466" lengthAdjust="spacingAndGlyphs">.........................---+##+############+++++..</text>
+    <text x="22" y="262.5" textLength="466" lengthAdjust="spacingAndGlyphs">...........................-------++####++-----#...</text>
+    <text x="22" y="275" textLength="466" lengthAdjust="spacingAndGlyphs">...............................----+#####--........</text>
+    <text x="22" y="287.5" textLength="466" lengthAdjust="spacingAndGlyphs">..................................---##+--.........</text>
+    <text x="22" y="300" textLength="466" lengthAdjust="spacingAndGlyphs">...................................--+-+#..........</text>
+    <text x="22" y="312.5" textLength="466" lengthAdjust="spacingAndGlyphs">....................................#-.............</text>
+    <text x="22" y="325" textLength="466" lengthAdjust="spacingAndGlyphs">...................................................</text>
+  </g>
+</svg>
