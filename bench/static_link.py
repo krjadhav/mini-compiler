@@ -1,5 +1,5 @@
-"""Compare display-array vs -fstatic-link-reg on deep_nest.wend (M-series).
-Run from the repository root after `make wendc runtime.o`."""
+"""Compare display-array vs -fstatic-link-reg on deep_nest.iruka (M-series).
+Run from the repository root after `make irukac runtime.o`."""
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -26,7 +26,7 @@ with TemporaryDirectory() as directory:
     for name, flags in [("display", []), ("static-link", ["-fstatic-link-reg"])]:
         asm = Path(directory) / f"{name}.s"
         binary = Path(directory) / name
-        subprocess.run(["./wendc", *flags, "bench/programs/deep_nest.wend",
+        subprocess.run(["./irukac", *flags, "bench/programs/deep_nest.iruka",
                         "-o", asm], check=True)
         subprocess.run(["cc", asm, "runtime.o", "-o", binary], check=True)
         outputs[name] = subprocess.check_output([binary])

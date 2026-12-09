@@ -1,4 +1,4 @@
-"""Run from the repository root on Apple Silicon after make wendc runtime.o."""
+"""Run from the repository root on Apple Silicon after make irukac runtime.o."""
 from pathlib import Path
 import re
 from statistics import median
@@ -9,7 +9,7 @@ with TemporaryDirectory() as directory:
     asm = Path(directory) / "program.s"
     binary = Path(directory) / "program"
     for name, expected in [("mandelbrot", "724645"), ("nqueens", "724")]:
-        subprocess.run(["./wendc", "-finstrument-print", f"bench/programs/{name}.wend",
+        subprocess.run(["./irukac", "-finstrument-print", f"bench/programs/{name}.iruka",
                         "-o", asm], check=True)
         subprocess.run(["cc", asm, "runtime.o", "-o", binary], check=True)
         shares = []

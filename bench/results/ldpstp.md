@@ -18,8 +18,8 @@ reloaded word and feed the two loads into the next iteration's stores.
 Run on arm64 macOS from the repository root.
 
 ```sh
-cc -Wall -Wextra -std=c11 -O2 bench/programs/ldpstp.c -o /tmp/wend-pairs
-/tmp/wend-pairs
+cc -Wall -Wextra -std=c11 -O2 bench/programs/ldpstp.c -o /tmp/iruka-pairs
+/tmp/iruka-pairs
 ```
 
 Apple clang 17.0.0, macOS 15.8.2, default scheduler. Each loop checks its

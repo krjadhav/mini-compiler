@@ -1,6 +1,6 @@
 # A register static link is not faster than a display array
 
-`bench/programs/deep_nest.wend` nests five levels of mutually recursive
+`bench/programs/deep_nest.iruka` nests five levels of mutually recursive
 functions; the depth-4 leaf reads locals from every enclosing frame, so
 every call does outer-frame traffic. Two ways to resolve an outer local:
 
@@ -29,7 +29,7 @@ Five rounds on an M3 Max, min of 7 samples each, identical output
 
 Median ratio 0.989. The two schemes are within noise of each other.
 
-Run from the repository root after `make wendc runtime.o`:
+Run from the repository root after `make irukac runtime.o`:
 
 ```sh
 python3 bench/static_link.py

@@ -2,7 +2,7 @@
 
 Best of five warmed batches, wall milliseconds including process launch. Default macOS scheduling.
 
-| program | output | compile | link | Wend | clang -O0 | clang -O2 | Wend/O0 | Wend/O2 | instructions | bytes |
+| program | output | compile | link | Iruka | clang -O0 | clang -O2 | Iruka/O0 | Iruka/O2 | instructions | bytes |
 |---|---|---|---|---|---|---|---|---|---|---|
 | fib_iter | -1978336197 | 1.882 | 42.289 | 4.886 | 11.191 | 4.093 | 0.44 | 1.19 | 41 | 33896 |
 | fib_rec | 832040 | 1.871 | 39.014 | 5.248 | 8.379 | 3.905 | 0.63 | 1.34 | 58 | 33912 |

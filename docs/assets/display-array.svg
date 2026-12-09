@@ -2,7 +2,7 @@
   <title id="title">The display array links a nested function to its enclosing stack frames</title>
   <rect width="720" height="430" rx="8" fill="#101923"/>
   <g font-family="monospace" font-size="13" fill="#d8e2ec">
-    <text x="24" y="32" fill="#b5e7da">_wend_display (global, one 8-byte entry per nesting depth)</text>
+    <text x="24" y="32" fill="#b5e7da">_iruka_display (global, one 8-byte entry per nesting depth)</text>
 
     <g stroke="#3e5c76" fill="#182b3a">
       <rect x="40" y="52" width="150" height="34"/>
@@ -45,7 +45,7 @@
 
     <text x="24" y="342" fill="#b5e7da">reading a var two levels out is one indexed load plus the local load:</text>
     <g fill="#d8e2ec">
-      <text x="40" y="368">adrp/ldr  x9, _wend_display   <tspan fill="#8fa3b8">; x9 = &amp;display[0]</tspan></text>
+      <text x="40" y="368">adrp/ldr  x9, _iruka_display   <tspan fill="#8fa3b8">; x9 = &amp;display[0]</tspan></text>
       <text x="40" y="390">ldr       x9, [x9, #16]       <tspan fill="#8fa3b8">; x9 = frame at depth 2</tspan></text>
       <text x="40" y="412">ldr       w0, [x9, #-offset]  <tspan fill="#8fa3b8">; the local itself</tspan></text>
     </g>

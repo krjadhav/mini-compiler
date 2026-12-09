@@ -1,9 +1,9 @@
-/* wendc - compiler for the Wend toy language, targeting AArch64 macOS.
+/* irukac - compiler for the Iruka toy language, targeting AArch64 macOS.
  *
  * Pipeline: lex -> parse (recursive descent) -> sema (scopes, types,
  * overload mangling, frame offsets) -> codegen (AArch64 asm to stdout).
  *
- * Build: cc -Wall -Wextra -std=c11 -O2 wendc.c -o wendc
+ * Build: cc -Wall -Wextra -std=c11 -O2 irukac.c -o irukac
  */
 #include <ctype.h>
 #include <stdarg.h>
@@ -23,7 +23,7 @@ static void *xalloc(size_t n) {
         size_t chunk = 1 << 20;
         if (n > chunk) chunk = n;
         char *base = malloc(chunk);
-        if (!base) { fprintf(stderr, "wendc: out of memory\n"); exit(1); }
+        if (!base) { fprintf(stderr, "irukac: out of memory\n"); exit(1); }
         arena_ptr = base;
         arena_end = base + chunk;
     }
@@ -43,7 +43,7 @@ static char *xstrdup(const char *s) {
 static _Noreturn void error(int line, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    fprintf(stderr, "wendc: line %d: ", line);
+    fprintf(stderr, "irukac: line %d: ", line);
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
     va_end(ap);
@@ -1055,8 +1055,8 @@ static void gen_storew(const char *reg, const char *base, int off) {
 }
 
 static void gen_display_addr(void) {
-    emit("\tadrp x9, _wend_display@PAGE");
-    emit("\tadd x9, x9, _wend_display@PAGEOFF");
+    emit("\tadrp x9, _iruka_display@PAGE");
+    emit("\tadd x9, x9, _iruka_display@PAGEOFF");
 }
 
 /* x9 := address of the frame that owns symbol s */
@@ -1079,7 +1079,7 @@ static void gen_frame_base(Symbol *s) {
  * frame on entry. x19 only ever holds our own frame, so rebuild the link
  * at every call site; ours is restored from x29 once the call returns.
  * Walking our own chain is sufficient because the callee's parent is
- * always a lexical ancestor of ours (Wend has no sibling calls). */
+ * always a lexical ancestor of ours (Iruka has no sibling calls). */
 static void gen_static_link_arg(int callee_depth) {
     if (!static_link_reg || callee_depth == 0) return;
     emit("\tmov x9, x19");
@@ -1284,10 +1284,10 @@ static void gen_stmt(Node *s, const char *ret_label) {
             strlits_tail = &lit->next;
             emit("\tadrp x0, %s@PAGE", lit->label);
             emit("\tadd x0, x0, %s@PAGEOFF", lit->label);
-            emit("\tbl _wend_print%s_str", s->op ? "" : "ln");
+            emit("\tbl _iruka_print%s_str", s->op ? "" : "ln");
         } else {
             gen_expr(s->a);
-            emit("\tbl _wend_print%s_%s", s->op ? "" : "ln", print_suffix(s->a->type));
+            emit("\tbl _iruka_print%s_%s", s->op ? "" : "ln", print_suffix(s->a->type));
         }
         break;
     case N_CALL: gen_expr(s); break;
@@ -1351,14 +1351,14 @@ static void gen_program(Node *prog) {
             emit("\t.byte %u", *p);
         emit("\t.byte 0");
     }
-    emit("\t.zerofill __DATA,__bss,_wend_display,%d,3", MAX_DEPTH * 8);
+    emit("\t.zerofill __DATA,__bss,_iruka_display,%d,3", MAX_DEPTH * 8);
 }
 
 static int literal(Node *n) {
     return n->kind == N_INTLIT || n->kind == N_BOOLLIT;
 }
 
-/* Evaluate using widened arithmetic, then truncate to a Wend word.
+/* Evaluate using widened arithmetic, then truncate to a Iruka word.
  * AArch64 sdiv returns zero on division by zero, including at runtime. */
 static void fold_constants(Node *n) {
     for (; n; n = n->next) {
@@ -1439,7 +1439,7 @@ static void dse_add(Symbol *s) {
     if (dse.n == dse.cap) {
         dse.cap = dse.cap ? dse.cap * 2 : 16;
         dse.set = realloc(dse.set, (size_t)dse.cap * sizeof *dse.set);
-        if (!dse.set) { fprintf(stderr, "wendc: out of memory\n"); exit(1); }
+        if (!dse.set) { fprintf(stderr, "irukac: out of memory\n"); exit(1); }
     }
     dse.set[dse.n++] = s;
 }
@@ -1594,7 +1594,7 @@ typedef struct IR {
     Opr d, a, b;
     Symbol *sym;        /* IR_LOAD/STORE/LDX/STX owner */
     const char *name;   /* IR_CALL target / IR_PSTR literal label */
-    int callee_depth;   /* IR_CALL: lexical depth of the wend callee */
+    int callee_depth;   /* IR_CALL: lexical depth of the iruka callee */
     int label;
     int nargs;
     Opr args[8];
@@ -1618,7 +1618,7 @@ static int new_vreg(void) {
         iv_start = realloc(iv_start, (size_t)iv_cap * sizeof *iv_start);
         iv_end = realloc(iv_end, (size_t)iv_cap * sizeof *iv_end);
         iv_isvar = realloc(iv_isvar, (size_t)iv_cap);
-        if (!iv_start || !iv_end || !iv_isvar) { fprintf(stderr, "wendc: out of memory\n"); exit(1); }
+        if (!iv_start || !iv_end || !iv_isvar) { fprintf(stderr, "irukac: out of memory\n"); exit(1); }
     }
     iv_start[nvreg] = 1 << 30;
     iv_end[nvreg] = -1;
@@ -1639,7 +1639,7 @@ static IR *ir_seal(IR *i) {
         if (ncall == ccap) {
             ccap = ccap ? ccap * 2 : 32;
             call_pos = realloc(call_pos, (size_t)ccap * sizeof *call_pos);
-            if (!call_pos) { fprintf(stderr, "wendc: out of memory\n"); exit(1); }
+            if (!call_pos) { fprintf(stderr, "irukac: out of memory\n"); exit(1); }
         }
         call_pos[ncall++] = ir_pos;
     }
@@ -1859,7 +1859,7 @@ static void lower_stmt(Node *s) {
             lcap = lcap ? lcap * 2 : 16;
             loop_lo = realloc(loop_lo, (size_t)lcap * sizeof *loop_lo);
             loop_hi = realloc(loop_hi, (size_t)lcap * sizeof *loop_hi);
-            if (!loop_lo || !loop_hi) { fprintf(stderr, "wendc: out of memory\n"); exit(1); }
+            if (!loop_lo || !loop_hi) { fprintf(stderr, "irukac: out of memory\n"); exit(1); }
         }
         loop_lo[nloops] = lo;
         loop_hi[nloops] = ir_pos;
@@ -1891,7 +1891,7 @@ static void lower_stmt(Node *s) {
             Opr v = lower_expr(s->a);
             i = ir_emit(IR_CALL);
             static char rt[32];
-            snprintf(rt, sizeof rt, s->op ? "wend_print_%s" : "wend_println_%s",
+            snprintf(rt, sizeof rt, s->op ? "iruka_print_%s" : "iruka_println_%s",
                      print_suffix(s->a->type));
             i->name = xstrdup(rt);
             i->args[0] = v;
@@ -1934,7 +1934,7 @@ static int by_start(const void *pa, const void *pb) {
 static void regalloc(void) {
     vphys = realloc(vphys, (size_t)(nvreg + 1) * sizeof *vphys);
     vslot = realloc(vslot, (size_t)(nvreg + 1) * sizeof *vslot);
-    if (!vphys || !vslot) { fprintf(stderr, "wendc: out of memory\n"); exit(1); }
+    if (!vphys || !vslot) { fprintf(stderr, "irukac: out of memory\n"); exit(1); }
     /* A variable vreg touched anywhere inside a loop is live around
      * the back edge (the next iteration re-reads it), so it holds its
      * register for the whole loop span. Expression temporaries are
@@ -2175,7 +2175,7 @@ static void emit_ir(IR *i) {
     case IR_PSTR:
         emit("\tadrp x0, %s@PAGE", i->name);
         emit("\tadd x0, x0, %s@PAGEOFF", i->name);
-        emit("\tbl _wend_print%s_str", i->op ? "" : "ln");
+        emit("\tbl _iruka_print%s_str", i->op ? "" : "ln");
         break;
     case IR_LABEL: emit("Li%d:", i->label); break;
     case IR_B: emit("\tb Li%d", i->label); break;
@@ -2273,7 +2273,7 @@ static void gen_ir_program(Node *prog) {
             emit("\t.byte %u", *p);
         emit("\t.byte 0");
     }
-    emit("\t.zerofill __DATA,__bss,_wend_display,%d,3", MAX_DEPTH * 8);
+    emit("\t.zerofill __DATA,__bss,_iruka_display,%d,3", MAX_DEPTH * 8);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2284,7 +2284,7 @@ static void gen_ir_program(Node *prog) {
 /* vars live in a linear-memory frame addressed through the same       */
 /* display scheme as the native backend (display at mem[0..128),       */
 /* frames grow up from the $sp global). Output goes through the host:  */
-/* println/print import six functions from the "wend" module. Wend     */
+/* println/print import six functions from the "iruka" module. Iruka     */
 /* ints are i32; division and remainder are guarded because wasm traps */
 /* on x/0 where AArch64 sdiv returns 0.                                */
 /* ------------------------------------------------------------------ */
@@ -2295,7 +2295,7 @@ static void bput(Buf *b, int byte) {
     if (b->n == b->cap) {
         b->cap = b->cap ? b->cap * 2 : 256;
         b->p = realloc(b->p, b->cap);
-        if (!b->p) { fprintf(stderr, "wendc: out of memory\n"); exit(1); }
+        if (!b->p) { fprintf(stderr, "irukac: out of memory\n"); exit(1); }
     }
     b->p[b->n++] = (unsigned char)byte;
 }
@@ -2477,7 +2477,7 @@ static void wgen_expr(Node *e) {
             wgen_expr(e->b);
             bput(&wcode, W_END);
         } else if (e->op == T_SLASH || e->op == T_PERCENT) {
-            /* wasm traps on x/0; Wend (like AArch64) yields 0 and a */
+            /* wasm traps on x/0; Iruka (like AArch64) yields 0 and a */
             int d = w_sdepth++;
             if (d >= 8) error(e->line, "division nesting too deep for wasm backend");
             wgen_expr(e->a);
@@ -2712,7 +2712,7 @@ static void gen_wasm_program(Node *prog) {
     sec.n = 0;
     buleb(&sec, W_NIMPORT);
     for (int i = 0; i < W_NIMPORT; i++) {
-        bname(&sec, "wend");
+        bname(&sec, "iruka");
         bname(&sec, wimports[i].name);
         bput(&sec, 0x00);
         buleb(&sec, imp_type[i]);
@@ -2854,13 +2854,13 @@ int main(int argc, char **argv) {
         if (instrument_print) {
             emit("\t.section __DATA,__mod_init_func,mod_init_funcs");
             emit("\t.p2align 3");
-            emit("\t.quad _wend_profile_start");
+            emit("\t.quad _iruka_profile_start");
         }
         flush_pending();
     }
-    if (ferror(out) || fclose(out)) { perror("wendc output"); return 1; }
+    if (ferror(out) || fclose(out)) { perror("irukac output"); return 1; }
     return 0;
 usage:
-    fprintf(stderr, "usage: wendc [--dump-ast] [--wasm] [-finstrument-print] [-fstatic-link-reg] [-O0] [-o path] source.wend\n");
+    fprintf(stderr, "usage: irukac [--dump-ast] [--wasm] [-finstrument-print] [-fstatic-link-reg] [-O0] [-o path] source.iruka\n");
     return 1;
 }

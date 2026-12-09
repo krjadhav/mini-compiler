@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="510" height="350" viewBox="0 0 510 350" role="img" aria-labelledby="title">
-  <title id="title">Mandelbrot set rendered by the Wend example</title>
+  <title id="title">Mandelbrot set rendered by the Iruka example</title>
   <rect width="510" height="350" rx="8" fill="#101923"/>
   <g font-family="monospace" font-size="13" fill="#b5e7da">
     <text x="22" y="25" textLength="466" lengthAdjust="spacingAndGlyphs">...................................................</text>

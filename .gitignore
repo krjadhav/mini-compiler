@@ -4,7 +4,7 @@
 .claude/
 skills-lock.json
 *.o
-wendc
+irukac
 tests/*.gen.s
 tests/*.bin
 tests/err.log

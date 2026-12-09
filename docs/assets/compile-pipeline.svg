@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="320" viewBox="0 0 720 320" role="img" aria-labelledby="title">
-  <title id="title">The wendc compile pipeline: lexer, parser, sema, then codegen, with optimization gates</title>
+  <title id="title">The irukac compile pipeline: lexer, parser, sema, then codegen, with optimization gates</title>
   <rect width="720" height="320" rx="8" fill="#101923"/>
   <g font-family="monospace" font-size="13" fill="#d8e2ec">
-    <text x="24" y="34" fill="#8fa3b8">tests/foo.wend</text>
+    <text x="24" y="34" fill="#8fa3b8">tests/foo.iruka</text>
     <path d="M 142 40 L 158 40" stroke="#8fa3b8" stroke-width="1.5"/>
     <path d="M 158 40 l -6 -4 v 8 z" fill="#8fa3b8"/>
 

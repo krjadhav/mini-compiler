@@ -27,8 +27,8 @@ def milliseconds(argv):
 
 def measure(src, tmp):
     asm = tmp / "program.s"
-    native = tmp / "wend"
-    compile_cmd = ["./wendc", src, "-o", asm]
+    native = tmp / "iruka"
+    compile_cmd = ["./irukac", src, "-o", asm]
     link_cmd = ["cc", asm, "runtime.o", "-o", native]
     compile_ms = milliseconds(compile_cmd)
     link_ms = milliseconds(link_cmd)
@@ -40,7 +40,7 @@ def measure(src, tmp):
         binary = tmp / opt
         run(["clang", opt, "-fwrapv", f"bench/equiv_c/{src.stem}.c", "-o", binary])
         if run([binary]) != output:
-            raise ValueError(f"{src}: {opt} output differs from Wend")
+            raise ValueError(f"{src}: {opt} output differs from Iruka")
         times.append(milliseconds([binary]))
     elapsed = milliseconds([native])
     count = len(re.findall(r"^\t[a-z]", asm.read_text(), re.M))
@@ -52,10 +52,10 @@ def measure(src, tmp):
 commit = run(["git", "rev-parse", "--short", "HEAD"]).decode().strip()
 rows = [f"## {datetime.now().astimezone():%Y-%m-%d %H:%M:%S %z} — {commit}", "",
         "Best of five warmed batches, wall milliseconds including process launch. Default macOS scheduling.",
-        "", "| program | output | compile | link | Wend | clang -O0 | clang -O2 | Wend/O0 | Wend/O2 | instructions | bytes |",
+        "", "| program | output | compile | link | Iruka | clang -O0 | clang -O2 | Iruka/O0 | Iruka/O2 | instructions | bytes |",
         "|" + "---|" * 11]
 with TemporaryDirectory() as directory:
-    for source in sorted(Path("bench/programs").glob("*.wend")):
+    for source in sorted(Path("bench/programs").glob("*.iruka")):
         row = measure(source, Path(directory))
         print(row, flush=True)
         rows.append(row)
