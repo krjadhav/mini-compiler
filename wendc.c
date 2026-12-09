@@ -948,6 +948,11 @@ static int label_ctr;
 static int cur_depth;
 static int temp_count;
 static int opt_level = 6;
+static int instrument_print;
+
+static const char *print_suffix(Type type) {
+    return instrument_print && type.kind == TY_INT ? "int_profiled" : type_name(type);
+}
 
 typedef struct StrLit {
     char *label;
@@ -1255,7 +1260,7 @@ static void gen_stmt(Node *s, const char *ret_label) {
             emit("\tbl _wend_print%s_str", s->op ? "" : "ln");
         } else {
             gen_expr(s->a);
-            emit("\tbl _wend_print%s_%s", s->op ? "" : "ln", type_name(s->a->type));
+            emit("\tbl _wend_print%s_%s", s->op ? "" : "ln", print_suffix(s->a->type));
         }
         break;
     case N_CALL: gen_expr(s); break;
@@ -1850,7 +1855,7 @@ static void lower_stmt(Node *s) {
             i = ir_emit(IR_CALL);
             static char rt[32];
             snprintf(rt, sizeof rt, s->op ? "wend_print_%s" : "wend_println_%s",
-                     type_name(s->a->type));
+                     print_suffix(s->a->type));
             i->name = xstrdup(rt);
             i->args[0] = v;
             i->nargs = 1;
@@ -2760,13 +2765,14 @@ int main(int argc, char **argv) {
     int dump = 0, wasm = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--dump-ast")) dump = 1;
+        else if (!strcmp(argv[i], "-finstrument-print")) instrument_print = 1;
         else if (!strcmp(argv[i], "--wasm")) wasm = 1;
         else if (!strcmp(argv[i], "-O0")) opt_level = 0;
         else if (!strcmp(argv[i], "-o") && i+1 < argc) output = argv[++i];
         else if (!input && argv[i][0] != '-') input = argv[i];
         else goto usage;
     }
-    if (!input) goto usage;
+    if (!input || (instrument_print && (dump || wasm))) goto usage;
     FILE *in = fopen(input, "rb");
     if (!in) { perror(input); return 1; }
     if (fseek(in, 0, SEEK_END)) { perror(input); return 1; }
@@ -2794,11 +2800,16 @@ int main(int argc, char **argv) {
         } else {
             gen_program(prog);
         }
+        if (instrument_print) {
+            emit("\t.section __DATA,__mod_init_func,mod_init_funcs");
+            emit("\t.p2align 3");
+            emit("\t.quad _wend_profile_start");
+        }
         flush_pending();
     }
     if (ferror(out) || fclose(out)) { perror("wendc output"); return 1; }
     return 0;
 usage:
-    fprintf(stderr, "usage: wendc [--dump-ast] [--wasm] [-O0] [-o path] source.wend\n");
+    fprintf(stderr, "usage: wendc [--dump-ast] [--wasm] [-finstrument-print] [-O0] [-o path] source.wend\n");
     return 1;
 }
