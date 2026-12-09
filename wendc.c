@@ -937,7 +937,7 @@ static FILE *out;
 static int label_ctr;
 static int cur_depth;
 static int temp_count;
-static int opt_level = 1;
+static int opt_level = 2;
 
 typedef struct StrLit {
     char *label;
@@ -949,12 +949,58 @@ static StrLit *strlits, **strlits_tail = &strlits;
 /* work queue of function bodies still to emit (nested defs appended) */
 static Node *emit_queue, **emit_tail = &emit_queue;
 
+/* Hold one candidate instruction until its successor is known. */
+static char pending[64];
+
+static void flush_pending(void) {
+    if (*pending) {
+        fprintf(out, "%s\n", pending);
+        pending[0] = 0;
+    }
+}
+
 static void emit(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(out, fmt, ap);
+    char small[256];
+    va_list copy;
+    va_copy(copy, ap);
+    int len = vsnprintf(small, sizeof small, fmt, copy);
+    va_end(copy);
+    if (len < 0) error(0, "cannot format assembly");
+    char *line = small;
+    if ((size_t)len >= sizeof small) {
+        line = xalloc((size_t)len + 1);
+        vsnprintf(line, (size_t)len + 1, fmt, ap);
+    }
     va_end(ap);
-    fputc('\n', out);
+    if (opt_level >= 2) {
+        if (!strncmp(pending, "\tb ", 3) && strlen(line) == strlen(pending+3)+1 &&
+            line[len-1] == ':' && !strncmp(line, pending+3, len-1)) pending[0] = 0;
+        if (!strcmp(pending, "\tmov x9, x29") &&
+            (!strncmp(line, "\tldr ", 5) || !strncmp(line, "\tstr ", 5))) {
+            char *addr = strstr(line, "[x9,");
+            if (addr) {
+                *addr = 0;
+                fprintf(out, "%s[x29,%s\n", line, addr+4);
+                pending[0] = 0;
+                return;
+            }
+        }
+        if (!strcmp(pending, "\tmov w0, #0") && !strncmp(line, "\tstr w0,", 8)) {
+            /* w0 can be live after a spill, so retain its defining move. */
+            flush_pending();
+            fprintf(out, "\tstr wzr,%s\n", line+8);
+            return;
+        }
+        flush_pending();
+        if ((size_t)len < sizeof pending && (!strncmp(line, "\tb ", 3) ||
+            !strcmp(line, "\tmov x9, x29") || !strcmp(line, "\tmov w0, #0"))) {
+            strcpy(pending, line);
+            return;
+        }
+    }
+    fprintf(out, "%s\n", line);
 }
 
 static void emit_imm(const char *reg, long val) {
@@ -1287,7 +1333,7 @@ int main(int argc, char **argv) {
     out = output ? fopen(output, "w") : stdout;
     if (!out) { perror(output); return 1; }
     if (dump) dump_ast(prog, 0);
-    else gen_program(prog);
+    else { gen_program(prog); flush_pending(); }
     if (ferror(out) || fclose(out)) { perror("wendc output"); return 1; }
     return 0;
 usage:
