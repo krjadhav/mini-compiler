@@ -55,7 +55,7 @@ static _Noreturn void error(int line, const char *fmt, ...) {
 /* ------------------------------------------------------------------ */
 typedef enum {
     T_EOF, T_INTLIT, T_IDENT, T_STRLIT,
-    T_VAR, T_FUN, T_IF, T_ELSE, T_WHILE, T_RETURN, T_PRINTLN,
+    T_VAR, T_FUN, T_IF, T_ELSE, T_WHILE, T_RETURN, T_PRINTLN, T_PRINT,
     T_TRUE, T_FALSE, T_AND, T_OR, T_NOT, T_INT, T_BOOL, T_VOID,
     T_LPAREN, T_RPAREN, T_LBRACE, T_RBRACE, T_LBRACKET, T_RBRACKET,
     T_COMMA, T_SEMI, T_COLON, T_ASSIGN,
@@ -78,6 +78,7 @@ static Token tok;           /* current token */
 static const struct { const char *kw; TokKind k; } keywords[] = {
     {"var", T_VAR}, {"fun", T_FUN}, {"if", T_IF}, {"else", T_ELSE},
     {"while", T_WHILE}, {"return", T_RETURN}, {"println", T_PRINTLN},
+    {"print", T_PRINT},
     {"true", T_TRUE}, {"false", T_FALSE}, {"and", T_AND}, {"or", T_OR},
     {"not", T_NOT}, {"int", T_INT}, {"bool", T_BOOL}, {"void", T_VOID},
 };
@@ -473,8 +474,10 @@ static Node *parse_stmt(void) {
         expect(T_SEMI, "';'");
         return n;
     }
-    if (accept(T_PRINTLN)) {
+    if (tok.kind == T_PRINTLN || tok.kind == T_PRINT) {
         Node *n = node(N_PRINT, line);
+        if (tok.kind == T_PRINT) n->op = T_PRINT;   /* no trailing newline */
+        next_token();
         if (tok.kind == T_STRLIT) {
             Node *s = node(N_STRLIT, tok.line);
             s->sval = tok.sval;
@@ -1243,10 +1246,10 @@ static void gen_stmt(Node *s, const char *ret_label) {
             strlits_tail = &lit->next;
             emit("\tadrp x0, %s@PAGE", lit->label);
             emit("\tadd x0, x0, %s@PAGEOFF", lit->label);
-            emit("\tbl _wend_println_str");
+            emit("\tbl _wend_print%s_str", s->op ? "" : "ln");
         } else {
             gen_expr(s->a);
-            emit("\tbl _wend_println_%s", type_name(s->a->type));
+            emit("\tbl _wend_print%s_%s", s->op ? "" : "ln", type_name(s->a->type));
         }
         break;
     case N_CALL: gen_expr(s); break;
@@ -1518,7 +1521,7 @@ static void dump_ast(Node *n, int depth) {
     static const char *ops[] = {
         [T_AND]="and", [T_OR]="or", [T_NOT]="not", [T_PLUS]="+", [T_MINUS]="-",
         [T_STAR]="*", [T_SLASH]="/", [T_PERCENT]="%", [T_EQ]="==", [T_NE]="!=",
-        [T_LT]="<", [T_GT]=">", [T_LE]="<=", [T_GE]=">="
+        [T_LT]="<", [T_GT]=">", [T_LE]="<=", [T_GE]=">=", [T_PRINT]="print"
     };
     for (; n; n = n->next) {
         fprintf(out, "%*s%s", depth * 2, "", names[n->kind]);
