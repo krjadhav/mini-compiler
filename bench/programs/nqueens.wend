@@ -1,0 +1,21 @@
+fun main() {
+    var col:int[10];
+    fun place(row:int):int {
+        if row == 10 { return 1; }
+        var count:int=0;
+        var c:int=0;
+        while c < 10 {
+            var j:int=0;
+            while j < row and col[j] != c and col[j]-c != row-j and c-col[j] != row-j {
+                j=j+1;
+            }
+            if j == row {
+                col[row]=c;
+                count=count+place(row+1);
+            }
+            c=c+1;
+        }
+        return count;
+    }
+    println place(0);
+}
