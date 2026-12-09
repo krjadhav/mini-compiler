@@ -938,7 +938,7 @@ static FILE *out;
 static int label_ctr;
 static int cur_depth;
 static int temp_count;
-static int opt_level = 3;
+static int opt_level = 4;
 
 typedef struct StrLit {
     char *label;
@@ -1057,6 +1057,29 @@ static void gen_frame_base(Symbol *s) {
 static void gen_expr(Node *e);
 static void gen_stmt(Node *s, const char *ret_label);
 
+static int reduce_power_of_two(Node *e) {
+    if (e->b->kind != N_INTLIT) return 0;
+    if (e->op != T_STAR && e->op != T_SLASH && e->op != T_PERCENT) return 0;
+    long divisor = e->b->ival;
+    if (divisor <= 0 || (divisor & (divisor-1))) return 0;
+    int shift = 0;
+    while ((1L << shift) != divisor) shift++;
+    gen_expr(e->a);
+    if (!shift) {
+        if (e->op == T_PERCENT) emit("\tmov w0, #0");
+    } else if (e->op == T_STAR) {
+        emit("\tlsl w0, w0, #%d", shift);
+    } else {
+        /* Bias negative operands for truncation toward zero. */
+        emit("\tasr w8, w0, #31");
+        emit("\tadd w8, w0, w8, lsr #%d", 32-shift);
+        emit("\tasr w8, w8, #%d", shift);
+        if (e->op == T_PERCENT) emit("\tsub w0, w0, w8, lsl #%d", shift);
+        else emit("\tmov w0, w8");
+    }
+    return 1;
+}
+
 static void gen_expr(Node *e) {
     switch (e->kind) {
     case N_INTLIT:
@@ -1088,6 +1111,7 @@ static void gen_expr(Node *e) {
         break;
     }
     case N_BINOP:
+        if (opt_level >= 4 && reduce_power_of_two(e)) break;
         if (e->op == T_AND || e->op == T_OR) {
             int n = label_ctr++;
             gen_expr(e->a);

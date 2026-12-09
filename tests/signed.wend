@@ -1,0 +1,9 @@
+fun check(x:int) {
+    println x / 4;
+    println x % 4;
+    println x * 8;
+}
+fun main() {
+    check(-7);
+    check(7);
+}
